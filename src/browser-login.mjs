@@ -40,7 +40,8 @@ function envBrowserOverride(env) {
 
 // AiPy 客户端同款 UA 只有一份，定义在 src/ua.mjs（全插件出站请求共用）。
 // 这里保留这两个导出名，是因为 src/hooks/methods.mjs 等调用方一直按它取。
-export { AIPY_APP_VERSION, aipyUserAgent } from "./ua.mjs"
+import { AIPY_APP_VERSION, aipyUserAgent } from "./ua.mjs"
+export { AIPY_APP_VERSION, aipyUserAgent }
 
 function cacheDir() {
   return join(homedir(), ".cache", "magpie")
@@ -354,9 +355,22 @@ export async function launchLoginWindow(url, { timeoutMs = 20_000 } = {}) {
     { stdio: "ignore", detached: false, windowsHide: false },
   )
 
+  // spawn 失败（路径写错 / ENOENT）必须变成**可捕获的拒绝**，而不是进程级
+  // unhandled 'error' 事件把整个 host 带崩 —— 那样「浏览器登录」的回退永远走不到。
+  let spawnError = null
+  child.on("error", (e) => {
+    spawnError = e
+  })
+
   const deadline = Date.now() + timeoutMs
   let ready = false
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(
+        `浏览器进程启动失败（${cand.name}）：${spawnError.message}。` +
+          `检查环境变量 MAGPIE_LINGXI_BROWSER / MAGPIE_TRUSTOKEN_BROWSER 指向的路径是否正确。`,
+      )
+    }
     try {
       await getJson(`http://127.0.0.1:${port}/json/version`, 1500)
       ready = true
@@ -464,3 +478,4 @@ export async function launchLoginWindow(url, { timeoutMs = 20_000 } = {}) {
 
   return { port, profileDir: dir, waitForLogin, getCookies, uaStats, close }
 }
+

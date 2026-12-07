@@ -2,7 +2,7 @@
 //
 //   ① 本机登录（读取 AiPy 会话）   —— 点一下把 AiPy Pro 客户端里已登录的号导入
 //   ② 手机号登录（弹窗）           —— 受控浏览器完成手机号 / 微信 / 密码登录，插件回收 token
-//   ③ 粘贴令牌（无浏览器）         —— 自己从网页拿 access_token 粘进来，适合打不开 Chromium 的机器
+//   ③ 浏览器登录（微信扫码 / 密码） —— 不预设手机号，受控浏览器打开官方登录页，任意方式登录后自动导入
 //
 // 为什么入口集合必须恒定：magpie 的登录页按 methods 的**位置**（渲染时的 index）回调插件，
 // 而插件每次 providers RPC 都现算列表。集合一旦按「有没有账号」收缩，点第 2 条会错配到
@@ -199,11 +199,11 @@ export function makeMethods(c, deps = {}) {
           instructions:
             `没能启动受控浏览器（${reason}）。登录网址已复制到剪贴板：\n${loginUrl}\n\n` +
             `用系统浏览器完成手机号 / 微信登录后，如果地址栏跳到 aipy-pro://oauth?code=...（或提示打开 AiPy Pro），` +
-            `把整段网址粘到下面的输入框；拿不到 code 就改用「粘贴令牌（无浏览器）」。`,
+            `把整段网址粘到下面的输入框；拿不到 code 就改用「浏览器登录（微信扫码 / 密码）」。`,
           async callback(raw) {
             const t = String(raw || "").trim()
             if (!t) {
-              return { type: "failed", error: "没有拿到 code：请改用「粘贴令牌（无浏览器）」，或装一个 Chrome / Edge 后重试弹窗登录。" }
+              return { type: "failed", error: "没有拿到 code：请改用「浏览器登录（微信扫码 / 密码）」，或装一个 Chrome / Edge 后重试弹窗登录。" }
             }
             try {
               const code = /^aipy-pro:\/\/oauth\?/i.test(t) ? codeFromLocation(t) : t.replace(/^code[=:]\s*/i, "")
@@ -340,4 +340,5 @@ export function makeMethods(c, deps = {}) {
   // 顺序恒定：三条都返回，任何 index 都不会漂移。
   return [localLogin, phoneLogin, browserLogin]
 }
+
 

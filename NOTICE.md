@@ -14,8 +14,9 @@
 - `src/activities.mjs` —— 活动中心与会员等级的纯函数层
 - `src/hooks/usage.mjs` —— 等级 / 今日签到 / 可领任务进卡片
 - `src/hooks/checkin.mjs` —— 验证码、奖励冻结、任务门槛、活动提醒
-- `src/hooks/methods.mjs` —— 第三种登录入口（粘贴令牌）与恒定入口集合
+- `src/hooks/methods.mjs` —— 第三种登录入口（浏览器登录）与恒定入口集合
 - `src/models.mjs`、`src/context.mjs` —— 免费标记、免费额度优先标记、单价、扩充的静态模型表
 - 全部测试与文档
 
 厂商的模型名、接口路径与价格数据归 Trustoken / 爱派 AiPy 所有，本仓库只做只读调用。
+
