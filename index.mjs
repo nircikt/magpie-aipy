@@ -3,7 +3,7 @@
 // 一个站点、一个供应商、八个钩子。index 只做装配，实现全在 src/。
 //
 //   src/hooks/config.mjs    ① config(cfg)
-//   src/hooks/methods.mjs   ② auth.methods[]   （三种登录：本机会话 / 手机号弹窗 / 粘贴令牌）
+//   src/hooks/methods.mjs   ② auth.methods[]   （三种登录：本机会话 / 手机号弹窗 / 浏览器登录）
 //   src/hooks/refresh.mjs   ③ auth.refresh
 //   src/hooks/loader.mjs    ④ auth.loader
 //   src/hooks/usage.mjs     ⑤ auth.usage       （灵石余额 + 会员等级 + 今日签到状态）
@@ -88,3 +88,4 @@ export const AiPyAuthPlugin = buildPlugin(ctx)
 
 // 供测试引用（⚠ 入口不要导出其它「像插件的对象」，否则会被 magpie 当插件加载）
 export const _internal = { buildPlugin, ctx }
+

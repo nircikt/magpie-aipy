@@ -1,7 +1,7 @@
 {
   "name": "magpie-aipy",
-  "version": "1.0.0",
-  "description": "爱派 AiPy（Trustoken）for magpie —— 三种登录、实时模型目录与单价、免费模型标记、灵石余额、自动签到、每日任务、活动中心与会员等级。",
+  "version": "1.0.1",
+  "description": "爱派 AiPy（Trustoken）for magpie —— 本机 / 手机号弹窗 / 浏览器登录三种入口，实时模型目录与单价、免费模型标记、灵石余额、自动签到、每日任务、活动中心与会员等级。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -48,8 +48,8 @@
     "maxConcurrency": 4,
     "autoCheckin": true,
     "summary": {
-      "zh": "爱派 AiPy（Trustoken）：本机/手机号/令牌三种登录，模型目录带单价与免费标记，灵石余额、自动签到、每日任务、活动与会员等级。",
-      "en": "AiPy (Trustoken) for magpie: three sign-in paths, live model catalog with prices and free flags, 灵石 balance, auto check-in, daily tasks, activities and membership levels."
+      "zh": "爱派 AiPy（Trustoken）：本机 / 手机号弹窗 / 浏览器登录，模型目录带单价与免费标记，灵石余额、自动签到、每日任务、活动与会员等级。",
+      "en": "AiPy (Trustoken) for magpie: local-session / phone popup / browser sign-in, live models with prices and free flags, 灵石 balance, auto check-in, daily tasks, activities and membership levels."
     }
   },
   "scripts": {

@@ -103,12 +103,28 @@ test("methods 恒定三条且顺序固定（index 位置漂移会让第二个号
   assert.equal(a.length, 3)
   assert.match(a[0], /本机登录/)
   assert.match(a[1], /手机号登录/)
-  assert.match(a[2], /粘贴令牌/)
+  assert.match(a[2], /浏览器登录/)
 })
 
 test("本机没有 AiPy 会话时明确报错，不静默", async () => {
   const [local] = makeMethods(ctx, { readToken: async () => null })
   await assert.rejects(() => local.authorize(), /本机没有 AiPy 登录态/)
+})
+
+test("浏览器登录：受控浏览器起不来时回退为系统浏览器 + 粘贴 code", async () => {
+  const [, , third] = makeMethods(ctx, {
+    launchWindow: async () => {
+      throw new Error("没有找到 Chromium 内核浏览器")
+    },
+    copyToClipboard: async () => {},
+  })
+  const r = await third.authorize()
+  assert.equal(r.opened, false)
+  assert.equal(r.method, "code")
+  assert.ok(r.url.startsWith("https://www.trustoken.cn/api/oauth/authorize"))
+  assert.match(r.instructions, /已复制到剪贴板/)
+  const failed = await r.callback("")
+  assert.equal(failed.type, "failed")
 })
 
 test("本机登录查重：同一个号已存在时明确报错", async () => {
@@ -161,4 +177,6 @@ test("API Key 登录不显示灵石（说明原因，不报错）", async () => 
   assert.match(r.error, /API Key/)
   assert.deepEqual(r.windows, [])
 })
+
+
 

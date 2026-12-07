@@ -252,38 +252,85 @@ export function makeMethods(c, deps = {}) {
     },
   }
 
-  // ③ 粘贴令牌 —— 完全没有浏览器也能加号。
-  // 令牌从哪来：在浏览器里登录 trustoken.cn 后，控制台 `localStorage.getItem("user")`
-  // 里的 `token` 就是 access_token（也可以是 `Authorization: Bearer ...` 的整串）。
-  const pasteToken = {
+  // ③ 浏览器登录 —— 不预设手机号，微信扫码 / 密码 / 手机号都行。
+  // 与②同一条 OAuth PKCE 链路，只是不在登录前问任何东西：
+  // 打开受控浏览器（AiPy 客户端 UA）→ 用户用任意方式登录 → 插件回收 token 导入。
+  const browserLogin = {
     type: "oauth",
-    label: `${c.PROVIDER_NAME} 粘贴令牌（无浏览器）`,
+    label: `${c.PROVIDER_NAME} 浏览器登录（微信扫码 / 密码）`,
     async authorize() {
-      const instructions =
-        `在浏览器里登录 ${LOGIN_PAGE}，打开开发者工具的控制台，执行 ` +
-        "`JSON.parse(localStorage.getItem(\"user\")).token` ，把输出的令牌粘到下面的输入框。\n" +
-        `插件只会用它调 /api/user/self 验证身份，并顺手创建一把永久网关令牌（模型调用用）。`;
+      const inviteCode = inviteToUse()
+      const group = pickGroup()
+      // verifier 落盘，10 分钟可复用；account 固定 "browser"（同一台机器同一个流程）
+      const pkceFile = fileOf("oauth-pkce", { siteId: c.PROVIDER, account: "browser" })
+      const saved = readJson(pkceFile, null)
+      const reusable = saved?.verifier && saved?.challenge && Date.now() - Date.parse(saved.at || 0) < 10 * 60_000
+      const { verifier, challenge } = reusable ? saved : makePkce()
+      if (!reusable) writeJson(pkceFile, { verifier, challenge, account: "browser", at: new Date().toISOString() })
+
+      const loginUrl = authorizeUrlFor(challenge, undefined, inviteCode)
+      let win
+      try {
+        win = await launchWindowNow(loginUrl)
+      } catch (e) {
+        // 回退：受控浏览器起不来 → 复制网址 + 系统浏览器 + 接受粘 code（不是粘令牌）
+        const reason = String(e?.message ?? e).slice(0, 200)
+        try {
+          copyClipboard(loginUrl)
+        } catch {
+          // 剪贴板不可用就算了
+        }
+        return {
+          url: loginUrl,
+          opened: false,
+          method: "code",
+          instructions:
+            `没能启动受控浏览器（${reason}）。登录网址已复制到剪贴板：\n${loginUrl}\n\n` +
+            `用系统浏览器完成微信扫码 / 密码 / 手机号登录后，如果地址栏跳到 aipy-pro://oauth?code=...（或提示打开 AiPy Pro），` +
+            `把整段网址粘到下面的输入框；拿不到 code 就用「手机号登录（弹窗）」或装一个 Chrome / Edge 再试。`,
+          async callback(raw) {
+            const t = String(raw || "").trim()
+            if (!t) return { type: "failed", error: "没有拿到 code：请用「手机号登录（弹窗）」，或装 Chrome / Edge 后重试浏览器登录。" }
+            try {
+              const code = /^aipy-pro:\/\/oauth\?/i.test(t) ? codeFromLocation(t) : t.replace(/^code[=:]\s*/i, "")
+              const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+              const tok = tokenExpiry(tokenJson)
+              removeJson(pkceFile)
+              return await completeSignIn(
+                c,
+                { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
+                { group, affCode: inviteCode },
+              )
+            } catch (err) {
+              return { type: "failed", error: String(err?.message ?? err).slice(0, 500) }
+            }
+          },
+        }
+      }
+
       return {
-        url: LOGIN_PAGE,
-        opened: false,
-        method: "code",
-        instructions,
-        async callback(raw) {
-          const token = String(raw || "")
-            .trim()
-            .replace(/^authorization:\s*/i, "")
-            .replace(/^bearer\s+/i, "")
-            .replace(/^["']|["']$/g, "")
-          if (!token) return { type: "failed", error: "没有拿到令牌" }
-          if (token.length < 16 || /\s/.test(token)) {
-            return { type: "failed", error: "这不像一个 access_token（长度太短或含空格）：请只粘令牌本体" }
-          }
+        url: "",
+        opened: true,
+        method: "auto",
+        instructions: `已打开登录窗口（带 AiPy 客户端 UA）：微信扫码、密码、手机号都行，新号会自动走注册。在网页里完成验证后不用再点任何东西，插件会自动导入。`,
+        async callback() {
           try {
-            const self = await fetchSelf(token, "")
-            if (!self?.id) return { type: "failed", error: "令牌没换来账号：/api/user/self 没有返回用户（可能已过期）" }
-            return await completeSignIn(c, { access_token: token, refresh_token: token, expires_in: 2_592_000 })
+            await win.waitForLogin({ timeout: 5 * 60_000 })
+            const cookies = await win.getCookies()
+            const session = pickSessionCookie(cookies)
+            const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
+            const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+            const tok = tokenExpiry(tokenJson)
+            removeJson(pkceFile)
+            return await completeSignIn(
+              c,
+              { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
+              { group, affCode: inviteCode },
+            )
           } catch (e) {
             return { type: "failed", error: String(e?.message ?? e).slice(0, 500) }
+          } finally {
+            await win.close().catch(() => {})
           }
         },
       }
@@ -291,6 +338,6 @@ export function makeMethods(c, deps = {}) {
   }
 
   // 顺序恒定：三条都返回，任何 index 都不会漂移。
-  return [localLogin, phoneLogin, pasteToken]
+  return [localLogin, phoneLogin, browserLogin]
 }
 
