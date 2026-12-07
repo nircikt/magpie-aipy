@@ -1,0 +1,366 @@
+// src/api.mjs —— Trustoken 的两层 API
+//
+//   模型网关   https://api.trustoken.cn/v1      OpenAI 兼容，Bearer <api_key>
+//   账号 API   https://www.trustoken.cn/api     new-api，Bearer <access_token> + New-Api-User
+//
+// 三个约定（与脚手架一致）：
+//   ① 统一出口 read()：非 2xx、success:false、坏 JSON 都在这里变成异常
+//   ② 模型级错误用 404，不要 401 —— 401 会被 magpie 当成登录失效，整个账号被停
+//   ③ 每个请求都带超时
+
+import { BASE, WEB, QUOTA_PER_CNY, QUOTA_PER_STONE } from "./context.mjs"
+import { AIPY_UA as UA } from "./ua.mjs"
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = "", url = "" } = {}) {
+    super(message)
+    this.name = "ApiError"
+    this.status = status
+    this.code = code
+    this.url = url
+  }
+}
+
+export const TIMEOUT = { short: 10_000, long: 120_000 }
+
+// 与 AiPy Pro 客户端同款 UA（2026-11-04 实测：签到 / 任务状态接口对 UA 不敏感，
+// 三种 UA 返回一致；统一成客户端 UA 是为了将来风控收紧时仍有正确身份，别退回裸露的库名）
+// 值只在 src/ua.mjs 里定义一份，loader / browser-login / oauth 取的是同一个常量。
+
+export function headersFor(auth = {}) {
+  const h = {
+    "content-type": "application/json",
+    accept: "application/json",
+    "user-agent": UA,
+  }
+  if (auth.token) h.authorization = `Bearer ${auth.token}`
+  return h
+}
+
+function webHeaders(token, uid) {
+  const h = headersFor({ token })
+  if (uid !== undefined && uid !== null && String(uid) !== "") h["new-api-user"] = String(uid)
+  return h
+}
+
+export async function read(res, url = "") {
+  const text = await res.text()
+  let body
+  try {
+    body = text ? JSON.parse(text) : {}
+  } catch {
+    throw new ApiError(`返回的不是 JSON：${text.slice(0, 200)}`, { status: res.status, url })
+  }
+  if (!res.ok) {
+    throw new ApiError(body?.message || body?.error?.message || `HTTP ${res.status}`, {
+      status: res.status,
+      code: String(body?.code ?? body?.error?.code ?? ""),
+      url,
+    })
+  }
+  if (body && body.success === false) {
+    throw new ApiError(body.message || "接口返回 success:false", {
+      status: res.status,
+      code: String(body?.code ?? ""),
+      url,
+    })
+  }
+  return body
+}
+
+async function request(url, { method = "GET", headers, body, timeout = TIMEOUT.short } = {}) {
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  })
+  return read(res, url)
+}
+
+// ── 账号 API（www.trustoken.cn/api） ──────────────────────────────────
+
+async function webGet(path, token, uid) {
+  return request(`${WEB}${path}`, { headers: webHeaders(token, uid) })
+}
+
+/**
+ * POST 但**不因 success:false 抛异常** —— 签到/领奖的「今天已签」「未到时间」
+ * 都是 HTTP 200 + success:false，属于正常业务结果，由调用方解释。
+ */
+async function webPostSoft(path, token, uid, body) {
+  const url = `${WEB}${path}`
+  const res = await fetch(url, {
+    method: "POST",
+    headers: webHeaders(token, uid),
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(TIMEOUT.short),
+  })
+  const text = await res.text()
+  let json
+  try {
+    json = text ? JSON.parse(text) : {}
+  } catch {
+    throw new ApiError(`返回的不是 JSON：${text.slice(0, 200)}`, { status: res.status, url })
+  }
+  if (!res.ok) {
+    throw new ApiError(json?.message || `HTTP ${res.status}`, {
+      status: res.status,
+      code: String(json?.code ?? ""),
+      url,
+    })
+  }
+  return json
+}
+
+export async function sendSmsCode(mobile) {
+  const body = await webPostSoft("/api/sms/code", "", null, { mobile })
+  if (body.success === false) {
+    throw new ApiError(body.message || "短信发送失败：可能触发了风控，或号码格式不对", {
+      url: `${WEB}/api/sms/code`,
+    })
+  }
+  return body
+}
+
+export async function loginMobile(phone_number, code, aff = "") {
+  const body = await webPostSoft("/api/user/login/mobile", "", null, { phone_number, code, aff })
+  if (body.success === false) {
+    throw new ApiError(body.message || "登录失败：验证码错误或已过期", {
+      url: `${WEB}/api/user/login/mobile`,
+    })
+  }
+  return body
+}
+
+export async function registerMobile(phone_number, code, aff_code = "") {
+  const body = await webPostSoft("/api/user/register/mobile", "", null, {
+    phone_number,
+    code,
+    aff_code,
+  })
+  if (body.success === false) {
+    throw new ApiError(body.message || "注册失败：验证码错误或邀请码无效", {
+      url: `${WEB}/api/user/register/mobile`,
+    })
+  }
+  return body
+}
+
+export async function fetchSelf(token, uid) {
+  const body = await webGet("/api/user/self", token, uid)
+  return body.data
+}
+
+export async function fetchTokenList(token, uid) {
+  const body = await webGet("/api/token/?p=0&size=100", token, uid)
+  return Array.isArray(body.data) ? body.data : (body.data?.items ?? [])
+}
+
+export async function createApiToken(token, uid, name) {
+  const body = await request(`${WEB}/api/token/`, {
+    method: "POST",
+    headers: webHeaders(token, uid),
+    body: {
+      name,
+      remain_quota: 0,
+      expired_time: -1,
+      unlimited_quota: true,
+      model_limits_enabled: false,
+      model_limits: "",
+      allow_ips: "",
+      group: "",
+    },
+  })
+  return body.data ?? body
+}
+
+export async function checkinStatus(token, uid) {
+  const body = await webGet("/api/user/checkin/status", token, uid)
+  return body.data
+}
+
+/** 签到：success:false + message 是「未到窗口」等正常结果，不抛 */
+export async function doCheckin(token, uid) {
+  return webPostSoft("/api/user/checkin", token, uid)
+}
+
+export async function dailyTaskStatus(token, uid) {
+  const body = await webGet("/api/user/daily_tasks/status", token, uid)
+  return body.data?.tasks ?? []
+}
+
+export async function claimDailyTask(token, uid, task_type) {
+  return webPostSoft("/api/user/daily_tasks/claim", token, uid, { task_type })
+}
+
+// ── 公开端点（不用登录，也不带任何账号身份） ─────────────────────────
+//
+// 四个端点 2026-12-07 实测都是 200：价格表、活动列表、等级门槛、新号奖励。
+// 它们让插件在**未登录**时也能画出模型价格、免费标记和活动 —— 不需要先拿 token。
+
+async function publicGet(path, timeout = TIMEOUT.short) {
+  const url = `${WEB}${path}`
+  const res = await fetch(url, {
+    headers: { accept: "application/json", "user-agent": UA },
+    signal: AbortSignal.timeout(timeout),
+  })
+  return read(res, url)
+}
+
+/** 站点配置：quota_per_unit、签到/任务开关、注册奖励、邀请奖励… */
+export async function fetchSiteStatus() {
+  const body = await publicGet("/api/status")
+  return body?.data ?? {}
+}
+
+/** 价格表（含 model_ratio / model_price / completion_ratio / enable_groups） */
+export async function fetchPricing() {
+  const body = await publicGet("/api/pricing")
+  return Array.isArray(body?.data) ? body.data : []
+}
+
+/** 活动中心列表（含 quota 与起止时间） */
+export async function fetchActivities() {
+  const body = await publicGet("/api/activity_list")
+  return Array.isArray(body?.data) ? body.data : []
+}
+
+/** 等级门槛（凡人 / 筑基 / 金丹） */
+export async function fetchLevelBenefits() {
+  const body = await publicGet("/api/level_benefits")
+  return body?.data ?? {}
+}
+
+/** 新号注册奖励（`{amount, amount_text, quota}`），展示用，不接受任何身份 */
+export async function fetchRegisterReward() {
+  const body = await publicGet("/api/user/register/reward")
+  return body?.data ?? {}
+}
+
+/** 我的邀请统计（pending = 待结算人数）；需要登录 */
+export async function fetchInvitations(token, uid) {
+  const body = await webGet("/api/inviter/invitations/summary", token, uid)
+  return body?.data ?? {}
+}
+
+/** 提交活动申请（`content` ≤ 3000 字，前端上限 3000，服务端再校验） */
+export async function submitActivityApplication(token, uid, { activity_id, content }) {
+  return webPostSoft("/api/activity/application", token, uid, { activity_id, content })
+}
+
+
+/** 拿一个可用的 API key：优先 status===1 的，没有就创建一把 */
+export async function ensureApiKey(token, uid, name = "magpie") {
+  const tokens = await fetchTokenList(token, uid)
+  const live = tokens.find((t) => Number(t?.status) === 1 && t?.key)
+  if (live) return live.key
+  const created = await createApiToken(token, uid, `${name}-${Date.now().toString(36)}`)
+  const key = created?.key ?? created?.data?.key
+  if (!key) throw new ApiError("令牌列表为空，创建新令牌也没有返回 key", { url: `${WEB}/api/token/` })
+  return key
+}
+
+// ── 模型网关（api.trustoken.cn/v1） ──────────────────────────────────
+
+export async function fetchV1Models(apiKey) {
+  const body = await request(`${BASE}/models`, { headers: headersFor({ token: apiKey }) })
+  return Array.isArray(body?.data) ? body.data : []
+}
+
+/**
+ * 用**永久网关令牌**（auth.apiKey）读账户钱包 —— 账号登录令牌失效时唯一还能拿到余额的路。
+ *
+ * 为什么这条路存在：登录 access_token 30 天到期，且上游**没有** refresh_token 端点
+ * （见 src/hooks/refresh.mjs 的实测记录）。令牌一旦被上游作废，`/api/user/self` 就只剩
+ * `{"success":false,"message":"无权进行此操作，access token 无效"}`；但模型网关那把
+ * apiKey 是永久的，OpenAI 兼容的计费端点照样认它 —— 于是「余额」不必跟着登录态一起失效。
+ *
+ * 两个端点的口径（2026-11-28 逐值对拍，两个 `/api/user/self` 还活着的账号）：
+ *
+ *   GET /v1/dashboard/billing/subscription → hard_limit_usd = (剩余 + 已用) quota ÷ 500000
+ *   GET /v1/dashboard/billing/usage        → total_usage    = 已用 quota ÷ 5000（即已用灵石）
+ *
+ *   ⇒ 剩余灵石 = hard_limit_usd × 100 − total_usage
+ *
+ *   94   → 9400   − 7347.3022 = 2052.70（self.quota 10,263,489 ⇒ 2052.70，逐位相同）
+ *   96.5 → 9650   − 7878.809  = 1771.19（self.quota  8,855,955 ⇒ 1771.19，逐位相同）
+ *
+ * ⚠ 两个端点的除数**不同**（subscription 是 500000/USD，usage 是 5000/USD），
+ *   不能把两个数字直接相减 —— 必须先各自换算成 quota 再算余额。
+ * ⚠ 只读，不写；余额取整误差来自上游自己的浮点，不做二次修约。
+ */
+export async function fetchBillingBalance(apiKey) {
+  if (!apiKey) throw new ApiError("没有可用的网关令牌，读不到计费信息", { url: `${BASE}/dashboard/billing/subscription` })
+  const headers = headersFor({ token: apiKey })
+  const [sub, use] = await Promise.all([
+    request(`${BASE}/dashboard/billing/subscription`, { headers }),
+    request(`${BASE}/dashboard/billing/usage`, { headers }),
+  ])
+  const grantedQuota = Number(sub?.hard_limit_usd) * QUOTA_PER_CNY
+  const usedQuota = Number(use?.total_usage) * QUOTA_PER_STONE
+  if (!Number.isFinite(grantedQuota) || !Number.isFinite(usedQuota)) {
+    throw new ApiError("网关计费接口没有返回 hard_limit_usd / total_usage，无法换算灵石", {
+      url: `${BASE}/dashboard/billing/subscription`,
+    })
+  }
+  return {
+    stones: (grantedQuota - usedQuota) / QUOTA_PER_STONE,
+    used: usedQuota / QUOTA_PER_STONE,
+  }
+}
+
+/** 一次最小的 chat 调用（给每日任务用） */
+export async function chatOnce(apiKey, { model, content, max_tokens = 16, headers = {} }) {
+  const body = await request(`${BASE}/chat/completions`, {
+    method: "POST",
+    headers: { ...headersFor({ token: apiKey }), ...headers },
+    body: {
+      model,
+      messages: [{ role: "user", content }],
+      max_tokens,
+      stream: false,
+    },
+    timeout: TIMEOUT.long,
+  })
+  return body
+}
+
+// ── 错误语义 ─────────────────────────────────────────────────────────
+
+export function asModelError(e, modelId = "") {
+  if (!(e instanceof ApiError)) return e
+  const looksLikeModel = /model|模型|not found|不存在|no access|未开通/i.test(String(e.message))
+  if (looksLikeModel || e.status === 400 || e.status === 422) {
+    return Object.assign(new ApiError(e.message, { status: 404, code: e.code, url: e.url }), {
+      modelId,
+    })
+  }
+  return e
+}
+
+export function asSignInExpired(message = "登录已失效") {
+  return Object.assign(new Error(message), { signIn: "expired" })
+}
+
+export function isAuthFailure(e) {
+  return e instanceof ApiError && (e.status === 401 || e.status === 403)
+}
+
+/** new-api 账号接口在「登录令牌被作废」时的原话（2026-11-28 实测多个号同一句） */
+const LOGIN_DEAD =
+  /access\s*token\s*(?:无效|失效|过期|不存在|错误)|(?:无效|失效|过期)的?\s*(?:access\s*)?token|invalid\s+(?:access\s+)?token|token\s*(?:is\s+)?(?:invalid|expired|revoked)|未登录|请(?:先|重新)登录|重新登录|unauthorized|无权进行此操作/i
+
+/**
+ * 这条错误是不是「账号登录令牌已经不能用了」（不是额度、不是网络）。
+ *
+ * 为什么要单独判：`/api/user/self` 对作废令牌回的是 **HTTP 200 + success:false**，
+ * 文案 `无权进行此操作，access token 无效`。旧实现把它当普通失败原样显示成
+ * 「暂时无法获取额度：…」—— 「暂时」会让人一直等，而真相是：**必须重新登录**，
+ * 且模型调用（走永久 apiKey）其实一直是好的。
+ */
+export function isAccountLoginDead(e) {
+  if (!(e instanceof ApiError)) return false
+  if (e.status === 401) return true
+  return LOGIN_DEAD.test(String(e.message ?? ""))
+}
