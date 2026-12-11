@@ -36,6 +36,7 @@ import { fetchOAuthCode, exchangeOAuthCode, codeFromLocation } from "../src/oaut
 import { usageWindow, QuotaShapeError } from "../src/quota.mjs"
 import { saveGroup, defaultGroup, readGroups, pickGroup } from "../src/header-groups.mjs"
 import { ctx } from "../src/context.mjs"
+import { winBrowserCandidatePaths } from "../src/browser-login.mjs"
 
 const tmpDirs = []
 const mkTmp = () => {
@@ -1710,4 +1711,33 @@ test("saveGroup：坏文件 accounts:[] 归一成对象，不撑稀疏数组、�
   } finally {
     process.env.USERPROFILE = old
   }
+})
+
+// ── 第十九轮（1.1.18）─────────────────────────────────────────────────────
+
+test("winBrowserCandidatePaths：env 缺 ProgramFiles 回退路径带根反斜杠，非驱动器相对（第十九轮 P2）", () => {
+  const paths = winBrowserCandidatePaths({})
+  const chrome = paths.find((p) => p.name === "Chrome" && p.path.includes("Google"))
+  assert.ok(chrome, "应有 Chrome 候选")
+  assert.ok(/^C:\\/.test(chrome.path), `回退路径必须以 C:\\ 开头（旧代码 C:Program Files 是驱动器相对）：${chrome.path}`)
+  const edge = paths.find((p) => p.name === "Edge")
+  assert.ok(/^C:\\/.test(edge.path), "Edge 回退同样带根反斜杠")
+})
+
+test("ensureApiKey：>100 令牌时无限制令牌在第 2 页也能复用，不每次新建（第十九轮 P2）", async () => {
+  const gets = []
+  let posts = 0
+  const restricted = Array.from({ length: 100 }, (_, i) => ({ status: 1, key: `sk-r${i}`, unlimited_quota: true, model_limits_enabled: true, allow_ips: "", expired_time: -1 }))
+  configureFetch(async (url, init = {}) => {
+    const u = String(url)
+    if ((init.method || "GET") === "POST") { posts++; return jsonRes(200, { success: true, data: { key: "sk-new" } }) }
+    gets.push(u)
+    if (u.includes("p=0")) return jsonRes(200, { success: true, data: restricted })
+    if (u.includes("p=1")) return jsonRes(200, { success: true, data: [{ status: 1, key: "sk-page2", unlimited_quota: true, model_limits_enabled: false, allow_ips: "", expired_time: -1 }] })
+    return jsonRes(200, { success: true, data: [] })
+  })
+  const key = await ensureApiKey("tok", 1)
+  assert.equal(key, "sk-page2", "第 2 页的无限制令牌必须被复用")
+  assert.equal(posts, 0, "找到可复用令牌就不新建（旧代码只拉第一页 → 每次新建）")
+  assert.ok(gets.some((u) => u.includes("p=1")), "必须翻到第 2 页")
 })

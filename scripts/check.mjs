@@ -21,6 +21,10 @@ const bad = (m, why) => {
 const read = (p) => readFileSync(join(root, p), "utf8")
 const has = (p) => existsSync(join(root, p))
 
+// context.mjs 是纯常量模块（无副作用），直接 import 拿权威 ICON / PROVIDER_NAME / REFRESH_LEAD_MS，
+// 比正则抠字符串可靠（第十九轮契约自检增强）。
+const ctxMod = await import("../src/context.mjs")
+
 console.log("文件")
 for (const f of ["index.mjs", "package.json", "README.md", "CHANGELOG.md", "LICENSE", "registry-entry.json", "src/context.mjs"]) {
   has(f) ? ok(f) : bad(f, "缺文件：magpie 装包时会缺内容 / 市场卡片缺字段")
@@ -33,6 +37,7 @@ if (!pkg.name) bad("name", "没有包名")
 if (!String(pkg.main || "").endsWith("index.mjs")) bad("main", "magpie 从 main 找入口")
 if (!pkg.magpie?.name) bad("magpie.name", "卡片标题会退回包名")
 if (!pkg.magpie?.icon) bad("magpie.icon", "卡片没有图标")
+if (pkg.magpie?.icon !== ctxMod.ICON) bad("magpie.icon===ctx.ICON", "package.json 图标与 context.mjs 的 ICON 不一致 —— auth.icon 与卡片图标会不同（context.mjs:51 注释明言必须一致）")
 const kw = pkg.keywords || []
 for (const k of ["magpie", "magpie-plugin", "opencode"]) if (!kw.includes(k)) bad(`keywords:${k}`, "market 搜索靠这几个词")
 if (!pkg.magpie?.autoCheckin) bad("magpie.autoCheckin", "不开就不会自动签到")
@@ -44,6 +49,13 @@ const providerId = (read("src/context.mjs").match(/export const PROVIDER = "([^"
 if (!providerId) bad("PROVIDER", "context.mjs 里没有 provider id")
 if (reg.package !== pkg.name) bad("registry-entry.package", "与 package.json 的 name 不一致")
 if (!reg.providers?.includes(providerId)) bad("registry-entry.providers", "与 context.mjs 的 PROVIDER 不一致")
+if (pkg.magpie?.name !== reg.name || reg.name !== ctxMod.PROVIDER_NAME) {
+  bad("name 三处一致", `magpie.name / registry-entry.name / PROVIDER_NAME 不一致（${pkg.magpie?.name} / ${reg.name} / ${ctxMod.PROVIDER_NAME}）—— 卡片标题与市场名会漂移`)
+}
+const mc = Number((idx.match(/maxConcurrency:\s*(\d+)/) || [])[1])
+if (!(mc > 0)) bad("maxConcurrency", "index.mjs 的 maxConcurrency 必须 > 0，否则并发槽为 0 请求全堵")
+if (!idx.includes("refreshLead:")) bad("refreshLead", "index.mjs 缺 refreshLead —— 登录态不会提前续期")
+if (!(ctxMod.REFRESH_LEAD_MS > 0)) bad("REFRESH_LEAD_MS", "context.mjs 的 REFRESH_LEAD_MS 必须 > 0")
 if (!idx.includes("makeCheckin") || !idx.includes("makeUsage") || !idx.includes("makeLoader")) {
   bad("index.mjs", "钩子没装配齐 —— 模型列表 / 额度 / 请求接管会缺")
 }
@@ -64,6 +76,12 @@ for (const f of srcFiles) {
   if (String(f).includes("aipy-task-template")) continue
   const text = readFileSync(join(root, "src", String(f)), "utf8")
   if (/\/\/\s*(TODO|FIXME)\b/.test(text)) bad(`src/${f}`, "有 TODO / FIXME 未处理")
+}
+// 扫描扩到 index.mjs 与 scripts/（check.mjs 自身含 TODO/FIXME 正则字面量，排除避免自指误报）
+const extraFiles = ["index.mjs", ...readdirSync(join(root, "scripts")).filter((f) => f.endsWith(".mjs") && f !== "check.mjs").map((f) => `scripts/${f}`)]
+for (const rel of extraFiles) {
+  if (rel.includes("aipy-task-template")) continue
+  if (/\/\/\s*(TODO|FIXME)\b/.test(read(rel))) bad(rel, "有 TODO / FIXME 未处理")
 }
 
 console.log("测试")

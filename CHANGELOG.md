@@ -2,6 +2,19 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.18 — 2026-12-11
+
+第十九轮 fresh-eyes 复审（深读 status/api/pricing/catalog/quota/aipy-remote/check）：第十八轮代码零回归，补 2 个 P2 + 契约自检增强：
+
+- **browser-login Program Files 回退路径单反斜杠**：`"C:\Program Files"` 中 `\P` 是 NonEscapeCharacter，实际值 `C:Program Files`
+  是驱动器相对路径，env 缺 ProgramFiles 时标准安装的 Chrome/Edge 永远命中不了。改双反斜杠 `C:\\Program Files`。
+- **fetchTokenList 翻页**：固定 p=0&size=100 只拉第一页，>100 令牌且无限制令牌在第 2 页时 ensureApiKey 每次登录新建令牌、
+  令牌数单调增长。改循环翻页（兼容 data 数组与 data.items），短页/收满 total 即停，10 页上限防死循环。
+- **check.mjs 契约自检增强**：补 magpie.icon===ctx.ICON 相等、名字三处一致（magpie.name/registry-entry.name/PROVIDER_NAME）、
+  maxConcurrency>0 与 refreshLead>0 断言；TODO/泄露扫描从 src/ 扩到 index.mjs 与 scripts/。
+
+回归测试 155 → 157 全绿，契约自检全部通过。
+
 ## 1.1.17 — 2026-12-11
 
 第十八轮 fresh-eyes 复审（深读 relay/oauth/models-hook/methods/accounts/invite/store/activities/quota）：第十七轮代码零回归，补 4 个 P2：

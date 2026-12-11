@@ -56,8 +56,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 /** win32 固定候选路径（不做存在性过滤，纯函数方便测试锁形状） */
 export function winBrowserCandidatePaths(env = process.env) {
-  const pf = env.ProgramFiles || "C:\Program Files"
-  const pf86 = env["ProgramFiles(x86)"] || "C:\Program Files (x86)"
+  const pf = env.ProgramFiles || "C:\\Program Files"
+  const pf86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)"
   const local = env.LOCALAPPDATA || ""
   const home = env.USERPROFILE || homedir()
   const wjoin = pathWin32.join // Windows 路径必须用 win32 语义拼，ubuntu CI 上也要得到反斜杠

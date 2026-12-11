@@ -169,8 +169,20 @@ export async function fetchSelf(token, uid, opts = {}) {
 }
 
 export async function fetchTokenList(token, uid, opts = {}) {
-  const body = await webGet("/api/token/?p=0&size=100", token, uid, opts.signal)
-  return Array.isArray(body.data) ? body.data : (body.data?.items ?? [])
+  const size = 100
+  const out = []
+  // 翻页：>100 令牌时唯一可复用的无限制令牌可能在第 2 页，只拉第一页会让 ensureApiKey 每次登录
+  // 新建令牌、新令牌又进列表把无限制令牌越推越后，令牌数单调增长（第十九轮 P2）。兼容 data 数组
+  // 与 data.items 两种形状；短页/空页即停，收满 total 即停，设 10 页上限防上游 total 异常死循环。
+  for (let p = 0; p < 10; p++) {
+    const body = await webGet(`/api/token/?p=${p}&size=${size}`, token, uid, opts.signal)
+    const items = Array.isArray(body.data) ? body.data : (body.data?.items ?? [])
+    out.push(...items)
+    if (items.length < size) break
+    const total = Number(body.data?.total)
+    if (Number.isFinite(total) && total > 0 && out.length >= total) break
+  }
+  return out
 }
 
 export async function createApiToken(token, uid, name, opts = {}) {
