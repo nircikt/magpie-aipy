@@ -77,5 +77,22 @@ export async function runRemoteTask({
   })
   // 流必须读完：服务端按流式结算（include_usage）计数，提前断开可能不计
   const text = await res.text()
-  return { ok: res.ok, status: res.status, tid, tail: text.slice(-200) }
+  let ok = res.ok
+  // new-api 栈对 stream 请求也可能回 200+JSON 错误信封（{code:500,...}）；只看 res.ok
+  // 会把失败当成功 → checkin attempted 虚增、本机回退永不触发（第四轮 P2）。JSON 才解信封。
+  if (ok && String(res.headers?.get?.("content-type") || "").includes("application/json")) {
+    try {
+      const j = JSON.parse(text)
+      const codeNum = j?.code != null ? Number(j.code) : null
+      const codeOk = codeNum === 0 || codeNum === 200
+      const isErr =
+        (j?.error && (j.error.message || j.error.code)) ||
+        j?.success === false ||
+        (codeNum != null && !codeOk && !Array.isArray(j?.choices))
+      if (isErr) ok = false
+    } catch {
+      /* 非 JSON（真流式）按正常处理 */
+    }
+  }
+  return { ok, status: res.status, tid, tail: text.slice(-200) }
 }

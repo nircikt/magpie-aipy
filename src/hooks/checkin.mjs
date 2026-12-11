@@ -99,10 +99,11 @@ export async function settleDailyTasks({
 }) {
   const started = Date.now()
   const claimed = []
+  const failMsg = new Map() // task_type → 最近一次领取失败原因（成功即清除）
   let tasks = await status()
 
   for (;;) {
-    if (signal?.aborted) return { done: false, tasks, claimed, aborted: true }
+    if (signal?.aborted) return { done: false, tasks, claimed, aborted: true, failed: failedList(tasks, failMsg) }
     for (const t of tasks) {
       if (t.status !== "claimable") continue
       const r = await claim(t.task_type)
@@ -111,14 +112,31 @@ export async function settleDailyTasks({
         // 本地同步，避免同一轮里重复 claim
         t.status = "claimed"
         t.progress = t.target
+        failMsg.delete(t.task_type)
+      } else {
+        // 领取失败不能静默：claimable 不在 taskGaps 里，若不记下来会立即 done:true，
+        // 宿主当天不再重试、奖励过期未领（第四轮 P2）。记下原因，保持 claimable 继续轮询重试。
+        failMsg.set(t.task_type, String(r?.message ?? "未知原因").slice(0, 120))
       }
     }
-    if (taskGaps(tasks).length === 0) return { done: true, tasks, claimed }
-    if (Date.now() - started >= maxWaitMs) return { done: false, tasks, claimed }
+    // 还有 claimable（领过但失败、或新结算出来的）就不算 done
+    const pendingClaim = tasks.some((t) => t.status === "claimable")
+    if (taskGaps(tasks).length === 0 && !pendingClaim) return { done: true, tasks, claimed, failed: [] }
+    if (Date.now() - started >= maxWaitMs) {
+      return { done: false, tasks, claimed, claimFailed: failMsg.size > 0, failed: failedList(tasks, failMsg) }
+    }
     await sleepFn(intervalMs)
-    if (signal?.aborted) return { done: false, tasks, claimed, aborted: true }
+    if (signal?.aborted) return { done: false, tasks, claimed, aborted: true, failed: failedList(tasks, failMsg) }
     tasks = await status()
   }
+}
+
+/** 把仍在失败的任务整理成 [{title, message}]（标题取最新 tasks，缺则用 task_type） */
+function failedList(tasks, failMsg) {
+  return [...failMsg.entries()].map(([type, message]) => ({
+    title: tasks.find((t) => t.task_type === type)?.title ?? type,
+    message,
+  }))
 }
 
 /** 下一个北京时间 08:00 的 epoch ms（签到窗口开门 / captcha 次日重试的 until） */
@@ -329,6 +347,12 @@ export function makeCheckin(c) {
           credit += s
           claimed = true
           parts.push(`${cl.title} 领取 +${s} 灵石`)
+        }
+        if (settle.failed?.length) {
+          for (const f of settle.failed) parts.push(`${f.title} 领取失败：${f.message}`)
+          // 什么都没领到且领奖失败 → 报 failed 让宿主当天重试（重试会再领 claimable），
+          // 不再静默走 done 让奖励过期（第四轮 P2）。
+          if (!claimed) checkinFailed = true
         }
         parts.push(`每日任务进度 ${settle.tasks.map((t) => `${t.progress}/${t.target}`).join("、")}`)
 

@@ -34,17 +34,29 @@ export function makeLoader(c, deps = {}) {
         "user-agent": AIPY_UA,
       },
       async fetch(input, init) {
-        // 首发与重问共用：TTFB race（用户取消透传 499；首字节超时 504+kept）
+        // 首发与重问共用：TTFB 用 Promise.race（不依赖 fetch 配合 abort）——
+        // 宿主注入 fetch 可能吞 AbortSignal（C3/C5），只靠 ctl.abort 会永久挂死。
+        // 超时分支主动 abort 底层并返回 504+kept；用户取消透传 499。
         const fetchWithTtfb = async () => {
           const ctl = new AbortController()
           const signals = [init?.signal, ctl.signal].filter(Boolean)
           const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]
-          const timer = ttfbMs > 0 ? setTimeout(() => ctl.abort(new Error("ttfb")), ttfbMs) : null
+          let timer
+          const timeout = ttfbMs > 0
+            ? new Promise((_r, rej) => {
+                timer = setTimeout(() => {
+                  ctl.abort(new Error("ttfb"))
+                  rej(new Error("ttfb_timeout"))
+                }, ttfbMs)
+              })
+            : null
+          const p = fetchImpl(input, { ...init, signal })
+          p.catch(() => {}) // 超时先结算后，底层 fetch 可能晚 reject，吞掉避免 unhandledRejection
           try {
-            return await fetchImpl(input, { ...init, signal })
+            return await (timeout ? Promise.race([p, timeout]) : p)
           } catch (e) {
             if (init?.signal?.aborted) throw e // 用户取消：透传，宿主按 499 处理
-            if (ctl.signal.aborted) {
+            if (ctl.signal.aborted || String(e?.message ?? "").includes("ttfb_timeout")) {
               return new Response(
                 JSON.stringify({ error: { message: `上游首字节超时（${ttfbMs}ms）`, type: "upstream_timeout", code: "upstream_timeout" } }),
                 { status: 504, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },

@@ -317,13 +317,16 @@ export async function fetchBillingBalance(apiKey, opts = {}) {
     request(`${BASE}/dashboard/billing/subscription`, { headers, signal: opts.signal }),
     request(`${BASE}/dashboard/billing/usage`, { headers, signal: opts.signal }),
   ])
-  const grantedQuota = Number(sub?.hard_limit_usd) * QUOTA_PER_CNY
-  const usedQuota = Number(use?.total_usage) * QUOTA_PER_STONE
-  if (!Number.isFinite(grantedQuota) || !Number.isFinite(usedQuota)) {
+  // ⚠ Number(null)===0、Number("")===0 会骗过 isFinite：hard_limit_usd:null 会算出
+  //   grantedQuota=0 → stones=-used 负余额。必须显式排除 null/空串，缺字段抛错走 kept。
+  const hasNum = (v) => v != null && v !== "" && Number.isFinite(Number(v))
+  if (!hasNum(sub?.hard_limit_usd) || !hasNum(use?.total_usage)) {
     throw new ApiError("网关计费接口没有返回 hard_limit_usd / total_usage，无法换算灵石", {
       url: `${BASE}/dashboard/billing/subscription`,
     })
   }
+  const grantedQuota = Number(sub.hard_limit_usd) * QUOTA_PER_CNY
+  const usedQuota = Number(use.total_usage) * QUOTA_PER_STONE
   return {
     stones: (grantedQuota - usedQuota) / QUOTA_PER_STONE,
     used: usedQuota / QUOTA_PER_STONE,

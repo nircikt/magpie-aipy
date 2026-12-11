@@ -63,8 +63,12 @@ export function makeModels(c, deps = {}) {
           value = fallback
           ok = false
         }
-        st.cache.set(fp, { at: Date.now(), ok, value })
-        if (st.cache.size > 64) st.cache.delete(st.cache.keys().next().value)
+        // 取消（signal abort）导致的 fallback 不落缓存：否则一次取消把跨网关/GUI
+        // 所有实例的目录毒化成静态表 30s（与 usage.mjs 同一规矩，第四轮 P2）。
+        if (!signal?.aborted) {
+          st.cache.set(fp, { at: Date.now(), ok, value })
+          if (st.cache.size > 64) st.cache.delete(st.cache.keys().next().value)
+        }
         return value
       } finally {
         st.inflight.delete(fp)

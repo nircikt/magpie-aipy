@@ -24,7 +24,7 @@ import { writeJson, readJson } from "../src/store.mjs"
 import { nextBeijing8, settleDailyTasks } from "../src/hooks/checkin.mjs"
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
-import { ApiError, configureFetch, createApiToken } from "../src/api.mjs"
+import { ApiError, configureFetch, createApiToken, fetchBillingBalance } from "../src/api.mjs"
 import { ctx } from "../src/context.mjs"
 
 const tmpDirs = []
@@ -413,6 +413,98 @@ test("ensureAipyTasks：信号已取消 → created 0 / 已取消，不发任何
   assert.match(r.reason, /取消/)
 })
 
+// ── 第四轮 P0：readBodyText clone 超时不死锁（tee 单分支 cancel 会永久 await）──────
+test("readBodyText：clone 读挂死 body → 按时抛 body_read_timeout，不死锁", async () => {
+  const body = new ReadableStream({ start() {} }) // 永不投递
+  const res = new Response(body, { status: 403, headers: { "content-type": "application/json" } })
+  const guard = new Promise((_r, rej) => setTimeout(() => rej(new Error("DEADLOCK: readBodyText 未按时返回")), 2000))
+  await assert.rejects(() => Promise.race([readBodyText(res, { clone: true, ms: 30 }), guard]), /body_read_timeout/)
+})
+
+// ── 第四轮 P1：TTFB 用 Promise.race，注入 fetch 吞 signal 也能超时 ─────────────────
+test("makeLoader：注入 fetch 吞 AbortSignal（永不结算）→ TTFB 仍出 504", async () => {
+  const loader = makeLoader(ctx, { fetchImpl: () => new Promise(() => {}), ttfbMs: 30 })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 504)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+// ── 第四轮 P1：quota:null/"" 不被 Number 骗成 0（缺字段不填 0 修复补全）─────────────
+test("usage：quota:null / quota:\"\" → 降级网关计费，绝不 balance:0", async () => {
+  for (const q of [null, ""]) {
+    const u = makeUsage(ctx, {
+      fetchSelf: async () => ({ quota: q, used_quota: 100 }),
+      fetchBilling: async () => ({ stones: 88.5, used: 10 }),
+      fetchCheckin: async () => null,
+      loadLevels: async () => [],
+    })
+    const r = await u(async () => ({ type: "oauth", accountToken: "tokQ", uid: "1", apiKey: "kQ" }))
+    assert.equal(r.windows[0].balance, 88.5, `quota=${JSON.stringify(q)} 应降级到 88.5`)
+  }
+})
+
+// ── 第四轮 P2：models 取消不毒化共享目录缓存（与 usage 对齐）──────────────────────
+test("makeModels：首次取消的 fallback 不落缓存，换活 signal 再调重新拉 live", async () => {
+  let calls = 0
+  const m = makeModels(ctx, {
+    readModels: async (_k, { signal } = {}) => {
+      calls++
+      if (signal?.aborted) throw new Error("aborted")
+      return [{ id: "live-x", name: "Live X" }]
+    },
+    loadPricing: async () => new Map(),
+  })
+  const ctl = new AbortController()
+  ctl.abort()
+  await m(null, { auth: { key: "kM" }, signal: ctl.signal })
+  const live = await m(null, { auth: { key: "kM" } })
+  assert.equal(calls, 2, "取消那次不应落缓存，第二次应重新拉")
+  assert.ok(live["live-x"])
+})
+
+// ── 第四轮 P2：settle 领奖失败不再静默 done:true ─────────────────────────────────
+test("settleDailyTasks：claim 恒 success:false → done:false / claimFailed / failed 非空", async () => {
+  const r = await settleDailyTasks({
+    status: async () => [{ task_type: "ai5", title: "AI任务", status: "claimable", progress: 5, target: 5 }],
+    claim: async () => ({ success: false, message: "领取失败" }),
+    maxWaitMs: 0,
+    sleepFn: async () => {},
+  })
+  assert.equal(r.done, false)
+  assert.equal(r.claimFailed, true)
+  assert.equal(r.failed.length, 1)
+  assert.equal(r.claimed.length, 0)
+})
+
+// ── 第四轮 P2：非 JSON 200 透传也清 content-encoding/length（否则宿主二次解压炸）─────
+test("normalizeUpstream：200 非 JSON（HTML+gzip 头）→ 删 content-encoding/length", async () => {
+  const res = new Response("<html>ok</html>", { status: 200, headers: { "content-type": "text/html", "content-encoding": "gzip", "content-length": "99" } })
+  const out = await normalizeUpstream(res)
+  assert.equal(out.status, 200)
+  assert.equal(out.headers.get("content-encoding"), null)
+  assert.equal(out.headers.get("content-length"), null)
+})
+
+// ── 第四轮 P2：嵌套 error.code 字符串成功码 "0" 豁免；真错误文案不豁免 ──────────────
+test("normalizeUpstream：error.code:\"0\"+success 文案 → 200；code:\"0\"+余额不足 → 402", async () => {
+  const ok = await normalizeUpstream(jsonRes(200, { error: { code: "0", message: "success" } }))
+  assert.equal(ok.status, 200)
+  const money = await normalizeUpstream(jsonRes(200, { error: { code: "0", message: "余额不足，请充值" } }))
+  assert.equal(money.status, 402)
+})
+
+// ── 第四轮 P2：runRemoteTask 200+错误信封 → ok:false（补任务不虚报）─────────────────
+test("runRemoteTask：200+JSON 错误信封 code:500 → ok:false", async () => {
+  const r = await runRemoteTask({
+    apiKey: "k",
+    model: "qwen3.8-flash",
+    fetchImpl: async () => jsonRes(200, { code: 500, message: "上游错误" }),
+  })
+  assert.equal(r.ok, false)
+  assert.equal(r.status, 200)
+})
+
 // ── 第三轮：登录 auto callback 取消即停（不再空挂 5 分钟）─────────────────────
 test("loginCallback：取消信号传给 run，waitForLogin 提前退出 → 立刻返回「登录已取消」并关窗", async () => {
   let closed = 0
@@ -465,6 +557,15 @@ test("createApiToken：取消信号透传到建令牌 POST（登录取消不再�
   assert.equal(captured.aborted, false)
   ctl.abort()
   assert.equal(captured.aborted, true)
+})
+
+test("fetchBillingBalance：hard_limit_usd:null → 抛 ApiError（不算负余额）", async () => {
+  configureFetch(async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify(String(url).includes("subscription") ? { hard_limit_usd: null } : { total_usage: 100 }),
+  }))
+  await assert.rejects(() => fetchBillingBalance("k"), ApiError)
 })
 
 // ⚠ 放在最后：configureFetch 设的是 api.mjs 模块级单例，避免影响同进程其它用例

@@ -229,14 +229,31 @@ export const BODY_READ_MS = 30_000
  * 带总时长守卫地读响应体。超时 → 取消 body 释放连接并抛 body_read_timeout；
  * 其它读取错误原样抛（不取消，调用方可能还要用原 Response）。
  * clone=true 时读副本，原 Response 仍可用（不改写就原样交回）。
+ *
+ * ⚠ 用 reader 手动读而非 text()：text() 锁流后无法再 cancel。clone 会把流 tee 成
+ *   两分支，超时只 cancel 原分支时 tee 的 cancel promise 要等两分支都 cancel 才结算
+ *   —— await 单个 cancel 会死锁（第四轮 P0）。故超时两分支都 cancel 且都不 await。
  */
 export async function readBodyText(res, { clone = false, ms = BODY_READ_MS } = {}) {
   const target = clone ? res.clone() : res
+  if (!target.body) return await target.text()
+  const reader = target.body.getReader()
+  const dec = new TextDecoder()
+  let text = ""
   let timer
   let timedOut = false
+  const readAll = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      text += dec.decode(value, { stream: true })
+    }
+    return text + dec.decode()
+  })()
+  readAll.catch(() => {}) // 超时取消后 readAll 可能晚结算，吞掉避免 unhandledRejection
   try {
     return await Promise.race([
-      target.text(),
+      readAll,
       new Promise((_res, rej) => {
         timer = setTimeout(() => {
           timedOut = true
@@ -246,9 +263,10 @@ export async function readBodyText(res, { clone = false, ms = BODY_READ_MS } = {
     ])
   } catch (e) {
     if (timedOut) {
-      try {
-        await res.body?.cancel?.()
-      } catch {}
+      // 锁定流用 reader.cancel()；clone 时原分支也 cancel。都不 await（fire-and-forget），
+      // 否则 tee 单分支 cancel 的 promise 永不结算 → 死锁。
+      try { reader.cancel().catch(() => {}) } catch {}
+      if (clone) { try { res.body?.cancel?.().catch(() => {}) } catch {} }
     }
     throw e
   } finally {

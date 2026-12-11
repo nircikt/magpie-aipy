@@ -124,16 +124,24 @@ async function normalize200Json(res) {
   try {
     parsed = JSON.parse(text)
   } catch {
-    // 非 JSON 非 SSE 的 200：原样交回（宿主可能有自己的处理）
-    return new Response(text, { status: 200, headers: new Headers(res.headers) })
+    // 非 JSON 非 SSE 的 200：原样交回（宿主可能有自己的处理）。
+    // undici 已解压正文，content-encoding/content-length 不再成立，必须删（否则宿主二次解压炸）。
+    const hh = new Headers(res.headers)
+    hh.delete("content-length")
+    hh.delete("content-encoding")
+    return new Response(text, { status: 200, headers: hh })
   }
   const errObj = parsed?.error
   // 成功码认 0 与 200（含字符串 "200"/"0"，skill F3）：{code:"200",message:"success"}
   // 这类成功信封不是错误，误判 502 会把正常响应当上游故障。
   const codeNum = parsed?.code != null ? Number(parsed.code) : null
   const codeOk = codeNum === 0 || codeNum === 200
+  // 嵌套 error.code 也可能是字符串成功码 "0"/"200"（{error:{code:"0",message:"success"}}）；
+  // 仅当 code 是成功码且 message 不是已知错误文案时豁免，避免掩盖真错误（如 code:0 但「余额不足」）。
+  const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
+  const errIsSuccess = (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
   const isErr =
-    (errObj && typeof errObj === "object" && (errObj.message || errObj.code)) ||
+    (errObj && typeof errObj === "object" && (errObj.message || errObj.code) && !errIsSuccess) ||
     parsed?.success === false ||
     (codeNum != null && !codeOk && !Array.isArray(parsed?.choices))
   if (isErr) {
