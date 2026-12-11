@@ -50,10 +50,16 @@ export function makeModels(c, deps = {}) {
     // 穿过 inflight 检查、各自建 p 重复拉 /v1/models（第十四轮 P2）。把 pricing 挪进 p 内，
     // inflight 同步 set，并发第二个调用直接共享同一个 p。
     const p = (async () => {
-      const priceMap = await pricing().catch(() => new Map())
-      const fallback = markFellBack(offlineCatalog(priceMap))
-      if (!apiKey) return fallback
+      // 整个 body 包 try/finally：pricing()/offlineCatalog() 同步抛错（deps 注入可达）也必须清
+      // inflight，否则拒绝的 p 永久占位，同 fp 后续调用永远拿拒绝 Promise、loader 不再被调（第十八轮 P2）。
       try {
+        // 先让出一个微任务：IIFE 之后的 inflight.set(fp,p) 必须先于 body 执行。否则 pricing 同步抛错时
+        // finally 的 delete 跑在 set 之前（no-op），拒绝的 p 随后被 set 进 inflight 永久毒化，
+        // 同 fp 后续调用永远拿拒绝 Promise、loader 不再被调（第十八轮 P2）。
+        await Promise.resolve()
+        const priceMap = await pricing().catch(() => new Map())
+        const fallback = markFellBack(offlineCatalog(priceMap))
+        if (!apiKey) return fallback
         let value, ok
         try {
           const live = await readModels(apiKey, { signal })

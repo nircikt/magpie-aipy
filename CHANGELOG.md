@@ -2,6 +2,22 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.17 — 2026-12-11
+
+第十八轮 fresh-eyes 复审（深读 relay/oauth/models-hook/methods/accounts/invite/store/activities/quota）：第十七轮代码零回归，补 4 个 P2：
+
+- **pickGroup 对 accounts 内 null 条目抛 TypeError**：滚动邀请码分支 Object.values(accounts).find 直接读 g.affCode，
+  g 为 null 时抛错炸掉手机号/浏览器两条登录入口。find 回调加 g && typeof object && !Array.isArray 守卫。
+- **readGroups 归一 accounts 形状**：坏文件 accounts:[] / null / 标量时归一成 {}，否则 saveGroup 数字 uid 把数组撑成
+  稀疏数组落盘（下次 pickGroup 即崩）、非数字 uid 被 JSON.stringify 静默丢组。十五轮只守顶层数组，嵌套 accounts 漏网。
+- **freeLine cycleDay 过 hasNum + Number 内插**：十七轮给 level 接了 hasNum，cycleDay 同族漏网——true 显示「已签 true 天」、
+  ["3"] 穿透。改 hasNum 守卫且内插 Number(cycleDay)。
+- **makeModels inflight 同步抛错毒化**：pricing()/offlineCatalog() 同步抛错时 finally 的 delete 跑在 inflight.set 之前（no-op），
+  拒绝的 p 随后被 set 进 inflight 永久占位，同 fp 后续调用永远拿拒绝 Promise。整个 body 包 try/finally + 先让出一个微任务
+  使 inflight.set 先于 body 执行，finally 才能真正清除。
+
+回归测试 151 → 155 全绿，契约自检全部通过。
+
 ## 1.1.16 — 2026-12-11
 
 第十七轮 fresh-eyes 复审（深读 status/pricing/catalog/index/daily/aipy-local 等）：第十六轮代码零回归，补 4 个 P2（均为前轮修复的同族漏网调用点）：

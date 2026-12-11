@@ -36,7 +36,12 @@ export function readReferral() {
 export function readGroups() {
   const v = readJson(FILE(), {})
   // 排除数组：坏文件为 [] 时 saveGroup 整组会被 JSON.stringify 丢弃（第十五轮 P2）。
-  return v && typeof v === "object" && !Array.isArray(v) ? v : {}
+  const g = v && typeof v === "object" && !Array.isArray(v) ? v : {}
+  // accounts 形状守卫：坏文件 accounts:[] / null / 标量时归一成 {}。否则 pickGroup 的
+  // Object.values 踩 null 条目抛 TypeError 炸掉手机号/浏览器登录，saveGroup 数字 uid 把数组
+  // 撑成稀疏数组落盘、非数字 uid 被 JSON.stringify 静默丢组（第十八轮 P2，十五轮只守顶层数组）。
+  if (!g.accounts || typeof g.accounts !== "object" || Array.isArray(g.accounts)) g.accounts = {}
+  return g
 }
 
 /**
@@ -80,7 +85,7 @@ export function pickGroup() {
   }
   const rolling = readInvite()
   if (rolling) {
-    const hit = Object.values(all.accounts || {}).find((g) => String(g.affCode || "") === rolling)
+    const hit = Object.values(all.accounts || {}).find((g) => g && typeof g === "object" && !Array.isArray(g) && String(g.affCode || "") === rolling)
     if (hit) return hit
   }
   return defaultGroup()

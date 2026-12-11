@@ -34,7 +34,7 @@ import { freeLine } from "../src/hooks/usage.mjs"
 import { readAccountCodes } from "../src/invite.mjs"
 import { fetchOAuthCode, exchangeOAuthCode, codeFromLocation } from "../src/oauth.mjs"
 import { usageWindow, QuotaShapeError } from "../src/quota.mjs"
-import { saveGroup, defaultGroup, readGroups } from "../src/header-groups.mjs"
+import { saveGroup, defaultGroup, readGroups, pickGroup } from "../src/header-groups.mjs"
 import { ctx } from "../src/context.mjs"
 
 const tmpDirs = []
@@ -1425,7 +1425,7 @@ test("readGroups / readAccountCodes：数组形坏文件被排除，不当对象
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, "trustoken-header-groups.json"), "[]")
     writeFileSync(join(dir, "trustoken-invite-codes.json"), "[]")
-    assert.deepEqual(readGroups(), {}, "数组坏文件 → 空对象，saveGroup 才不会整组丢失")
+    assert.deepEqual(readGroups(), { accounts: {} }, "数组坏文件 → 归一对象（accounts 形状守卫），saveGroup 才不会整组丢失")
     assert.deepEqual(readAccountCodes(), {}, "数组坏文件 → 空对象")
     saveGroup({ uid: "999", accountId: "a9" })
     assert.equal(readGroups().accounts["999"].uid, "999", "排除数组后 saveGroup 正常落盘")
@@ -1646,6 +1646,67 @@ test("makeCheckin：user_level 缺失/布尔不谎报等级（hasNum 守卫消�
     const r = await p
     assert.ok(!/凡人/.test(r.message), "缺 user_level 不谎报凡人（旧代码 levelName(undefined)=凡人）")
     assert.match(r.message, /今天已签到（本轮第 3 天）/)
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+// ── 第十八轮（1.1.17）─────────────────────────────────────────────────────
+
+test("freeLine：cycleDay 布尔/数组不谎报已签天数（hasNum 守卫 + Number 内插）（第十八轮 P2）", () => {
+  assert.ok(!/已签/.test(freeLine({ checkedIn: false, cycleDay: true, level: 0, tasks: [] })), "true 不能显示已签 true 天")
+  assert.ok(!/已签/.test(freeLine({ checkedIn: false, cycleDay: ["3"], level: 0, tasks: [] })), "数组不能穿透")
+  assert.match(freeLine({ checkedIn: false, cycleDay: 5, level: 0, tasks: [] }), /已签 5 天/, "真数字仍显示")
+})
+
+test("makeModels：pricing 同步抛错不毒化 inflight，恢复后第二次调用成功（第十八轮 P2）", async () => {
+  let throwSync = true
+  let calls = 0
+  const m = makeModels(ctx, {
+    loadPricing: () => { if (throwSync) throw new Error("sync price boom"); return Promise.resolve(new Map()) },
+    readModels: async () => { calls++; return [{ id: "qwen3.8-flash" }] },
+  })
+  const auth = { key: "sk-poison" }
+  await assert.rejects(m({}, { auth }), /sync price boom/)
+  throwSync = false
+  const r = await m({}, { auth })
+  assert.ok(r, "inflight 已清，pricing 恢复后第二次调用成功（旧代码永久拿拒绝 p）")
+  assert.ok(calls >= 1, "readModels 被重新调用，不是只调 1 次")
+})
+
+test("pickGroup：accounts 含 null 条目不抛 TypeError，回退默认组（第十八轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const dir = join(home, ".cache", "magpie")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "trustoken-header-groups.json"), JSON.stringify({ accounts: { "123": null } }))
+    writeFileSync(join(dir, "trustoken-invite.json"), JSON.stringify({ code: "ROLL" }))
+    let g
+    assert.doesNotThrow(() => { g = pickGroup() }, "null 条目不能炸掉手机号/浏览器登录")
+    assert.ok(g && typeof g === "object" && !Array.isArray(g), "回退客户端身份默认组")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("saveGroup：坏文件 accounts:[] 归一成对象，不撑稀疏数组、不丢组（第十八轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const dir = join(home, ".cache", "magpie")
+    mkdirSync(dir, { recursive: true })
+    const f = join(dir, "trustoken-header-groups.json")
+    writeFileSync(f, JSON.stringify({ accounts: [] }))
+    saveGroup({ uid: "123", accountId: "a123" })
+    const saved = JSON.parse(readFileSync(f, "utf8"))
+    assert.ok(!Array.isArray(saved.accounts), "accounts 不能是稀疏数组（旧代码撑成 124 元素）")
+    assert.equal(saved.accounts["123"].uid, "123", "数字 uid 组正常落盘")
+    saveGroup({ uid: "wechat_abc", accountId: "aw" })
+    const saved2 = JSON.parse(readFileSync(f, "utf8"))
+    assert.equal(saved2.accounts["wechat_abc"].uid, "wechat_abc", "非数字 uid 组不被静默丢弃")
   } finally {
     process.env.USERPROFILE = old
   }
