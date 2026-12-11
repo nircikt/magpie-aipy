@@ -1,44 +1,67 @@
 // ④ auth.loader(getAuth) —— 请求接管
 //
 // 返回 baseURL + apiKey，magpie 的 SDK 会自动加 Authorization: Bearer。
-// 两种登录态都支持：
-//   oauth（手机号 / 粘贴 token） → auth.apiKey 是平台令牌
-//   api（直接粘 API Key）        → auth.key
+// 凭据读序全链一致：key || apiKey || access（B3：key 优先，兼容老记录）。
 //
-// 另外带一个 `fetch`（magpie 的插件契约：loader 的 fetch 一旦给了，
-// 聊天请求就走它，见 internal/plugin/host.js 的 `const f = typeof o.fetch === "function" ? o.fetch : fetch`）。
-// 它的唯一职责是把上游的 400/422 按语义翻译成 magpie 认的状态码，好让智能路由换号重试、
-// 不把 400 直接摔给客户端 —— 完整证据与判据在 `src/status.mjs` 顶部。
+// 自定义 fetch 的职责（宿主一旦拿到 loader.fetch 就用它替换默认网络层）：
+//   ① 走宿主注入的 options.fetch（铁律 3），不裸用 globalThis.fetch 绕开代理/CA/隔离层
+//   ② 首字节 Promise.race 超时（宿主可能给 signal，C3/C5）；用户取消透传给宿主按 499
+//   ③ 响应归一交 relay.mjs：400/422/403 语义翻译 + 200 业务信封/空正文归一 + SSE 空闲看门狗
 //
-// ⚠ 这里**不改请求**：不改 body、不改 Authorization、不加头 —— magpie 递进来的
-//   `input`/`init`（url + 已经带好 Bearer 的 headers + body + signal）原样转交。
-//   也不读任何非 400/422 的响应体（200 是 SSE 干流，读一下就废了）。
-//   唯一的例外是「渠道拒了这条请求」时把**同一条请求原样再发一次**（一次，不循环；
-//   body 不是可重放的字符串就不发）—— 见 src/status.mjs 顶部 issue #35 那段。
+// ⚠ 不改请求 body、不改 Authorization；渠道拒了这条请求时原样重问一次（issue #35，
+//   仅可重放 body、仅 400/422 渠道包装 4xx，见 status.mjs 顶部论证）。
 
 import { BASE } from "../context.mjs"
-import { replayableBody, rewriteRefusal } from "../status.mjs"
+import { replayableBody } from "../status.mjs"
+import { normalizeUpstream, TTFB_MS } from "../relay.mjs"
 import { AIPY_UA } from "../ua.mjs"
 
-export function makeLoader(c) {
+export function makeLoader(c, deps = {}) {
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch
+  const ttfbMs = deps.ttfbMs ?? TTFB_MS
+
   return async (getAuth) => {
     const auth = await getAuth()
     if (!auth) return {}
-    const apiKey = auth.type === "api" ? auth.key : auth.apiKey || auth.access
+    const apiKey = auth.key || auth.apiKey || auth.access
     if (!apiKey) return {}
     return {
       baseURL: BASE,
       apiKey,
       headers: {
-        // 官方 AiPy Pro 客户端 UA（唯一常量在 src/ua.mjs）。这一条以前写着
-        // `magpie-trustoken-auth/0.1.0`，会被 magpie 原样发给上游 —— 上游网关按
-        // `<product>/<version>` 认第三方客户端，命中就 403 TM.00000001。
+        // 官方 AiPy Pro 客户端 UA（唯一常量在 src/ua.mjs）。第三方客户端 UA 会被上游
+        // 网关按 `<product>/<version>` 认出并 403 TM.00000001。
         "user-agent": AIPY_UA,
       },
       async fetch(input, init) {
-        const res = await fetch(input, init)
-        return rewriteRefusal(res, {
-          resend: replayableBody(init) ? () => fetch(input, init) : undefined,
+        // 首发与重问共用：TTFB race（用户取消透传 499；首字节超时 504+kept）
+        const fetchWithTtfb = async () => {
+          const ctl = new AbortController()
+          const signals = [init?.signal, ctl.signal].filter(Boolean)
+          const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+          const timer = ttfbMs > 0 ? setTimeout(() => ctl.abort(new Error("ttfb")), ttfbMs) : null
+          try {
+            return await fetchImpl(input, { ...init, signal })
+          } catch (e) {
+            if (init?.signal?.aborted) throw e // 用户取消：透传，宿主按 499 处理
+            if (ctl.signal.aborted) {
+              return new Response(
+                JSON.stringify({ error: { message: `上游首字节超时（${ttfbMs}ms）`, type: "upstream_timeout", code: "upstream_timeout" } }),
+                { status: 504, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
+              )
+            }
+            throw e // 网络层错误：交宿主分类（502/503），不在此标登录失效
+          } finally {
+            if (timer) clearTimeout(timer)
+          }
+        }
+        const res = await fetchWithTtfb()
+        return normalizeUpstream(res, {
+          // 重问也必须过同款 TTFB + 归一（不带 resend 防递归）：否则 resend 的
+          // 200 错误信封被当成功、403 额度被丢回原始 400、挂死无超时（第三轮 P1）。
+          resend: replayableBody(init)
+            ? async () => normalizeUpstream(await fetchWithTtfb(), {})
+            : undefined,
         })
       },
     }

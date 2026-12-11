@@ -10,6 +10,7 @@
 
 import { randomBytes } from "node:crypto"
 import { buildMessages } from "./aipy-task-template.mjs"
+import { fetchOf } from "./api.mjs"
 
 export const REMOTE_TASK_BASE = "https://api.trustoken.cn/v1"
 /** 任务之间的最小间隔：过密会被结算漏掉（实测 40s 稳定，35s 留一点余量） */
@@ -53,7 +54,8 @@ export async function runRemoteTask({
   workdir = `${process.env.USERPROFILE || "C:\\Users\\user"}\\aipywork\\remote`,
   today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10),
   base = REMOTE_TASK_BASE,
-  fetchImpl = fetch,
+  fetchImpl = fetchOf(),
+  signal,
 }) {
   const tid = remoteTaskId()
   const body = {
@@ -65,11 +67,13 @@ export async function runRemoteTask({
     temperature: 0.6,
     tools: null,
   }
+  // 走宿主注入的 fetch（铁律 3）；外部取消信号与 120s 超时合并，任一触发即 abort
+  const timeout = AbortSignal.timeout(120_000)
   const res = await fetchImpl(`${base}/chat/completions`, {
     method: "POST",
     headers: remoteTaskHeaders(apiKey, tid),
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(120_000),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   })
   // 流必须读完：服务端按流式结算（include_usage）计数，提前断开可能不计
   const text = await res.text()

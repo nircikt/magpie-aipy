@@ -33,8 +33,10 @@ export const RATES = {
 /** 实测最低消费模型：输入 0.7471、输出 2.2538 quota/token（比 hy3 的输出便宜 25%） */
 export const CHEAPEST_MODEL = "qwen3.8-flash"
 
+/** 实测倍率；没量过的模型返回 null —— 绝不拿猜值喂进路由权重（skill §5）。
+ *  展示价走 pricing.mjs 的厂商倍率换算（stonesOf），不依赖这张实测表。 */
 export function rateOf(modelId) {
-  return RATES[String(modelId || "")] ?? { input: 0.75, output: 3.0 }
+  return RATES[String(modelId || "")] ?? null
 }
 
 /** quota → 人民币 */
@@ -47,8 +49,8 @@ export function quotaToStones(q) {
   return Number(q || 0) / 5_000
 }
 
-/** 每 1M token 的人民币价格（输入 / 输出） */
+/** 每 1M token 的人民币价格（输入 / 输出）—— 仅展示用，未实测按标准档估算 */
 export function cnyPerMillion(modelId) {
-  const r = rateOf(modelId)
+  const r = rateOf(modelId) ?? { input: 0.75, output: 3.0 }
   return { input: r.input * 2, output: r.output * 2 }
 }

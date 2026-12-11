@@ -1,0 +1,169 @@
+// src/relay.mjs —— 转发响应的「不报错但结果错」归一 + 超时看门狗
+//
+// loader 把上游 Response 交给宿主 SDK 之前先过这里：
+//   ① 400/422/403 → status.mjs 的语义翻译（钱→402、渠道→502、模型→404、限流→429）
+//   ② 200 + JSON 业务错误信封 / 空正文 / 空 choices → 归一成真实错误码（A1/A9：
+//      new-api 栈对 stream 请求回 200+JSON 错误信封是常态，原样透传会被宿主当流解析失败）
+//   ③ 200 + SSE → 原样透传，但套一个 body 空闲看门狗（只认真实 data: 续期，
+//      keepalive 不续期、CRLF/裸 CR 兼容、跨 chunk 拆行续期），上游挂死时注错并取消，
+//      不让一个挂死请求占满 maxConcurrency 槽（C3/C4）。
+//
+// ⚠ 绝不把 SSE 干流读干再重包（假流式）：看门狗只旁路监测字节，原样 enqueue。
+
+import { classifyMessage, rewriteRefusal, readBodyText, bodyTimeoutResponse } from "./status.mjs"
+
+const envNum = (k, d) => {
+  const n = Number(process.env[k])
+  return Number.isFinite(n) && n > 0 ? n : d
+}
+
+/** 首字节超时（响应头到达即解除）；默认 180s，慢模型不被误杀 */
+export const TTFB_MS = envNum("AIPY_TTFB_MS", 180_000)
+/** SSE body 空闲超时（只有真实 data: 帧续期）；默认 120s */
+export const IDLE_MS = envNum("AIPY_IDLE_MS", 120_000)
+
+function errorJson(status, code, message, extraHeaders = {}) {
+  return new Response(JSON.stringify({ error: { message, type: code, code } }), {
+    status,
+    headers: { "content-type": "application/json", ...extraHeaders },
+  })
+}
+
+/**
+ * SSE body 空闲看门狗：字节原样转发，旁路监测「多久没有真实 data: 帧」。
+ * 超时 → controller.error + 取消上游 reader（释放连接）。消费方背压不影响判定
+ * （pump 独立于宿主读取节奏，测的是上游投递而非宿主消费）。
+ */
+export function wrapSseWatchdog(res, idleMs = IDLE_MS) {
+  if (!(idleMs > 0) || !res.body) return res
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let carry = ""
+  let timer = null
+  let settled = false
+  const clear = () => {
+    if (timer) clearTimeout(timer)
+    timer = null
+  }
+  const stream = new ReadableStream({
+    start(controller) {
+      const arm = () => {
+        clear()
+        timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          try {
+            reader.cancel().catch(() => {})
+          } catch {}
+          try {
+            controller.error(new Error(`上游流空闲超时（${idleMs}ms 无 data: 帧）`))
+          } catch {}
+        }, idleMs)
+      }
+      arm()
+      const pump = () => {
+        if (settled) return
+        reader.read().then(
+          ({ value, done }) => {
+            if (settled) return
+            if (done) {
+              settled = true
+              clear()
+              try {
+                controller.close()
+              } catch {}
+              return
+            }
+            try {
+              controller.enqueue(value)
+            } catch {}
+            // 只有真实 data: 帧才续期；keepalive 注释（`: ...`）不续期。
+            // 跨 chunk：carry 保留上一块尾部，行首判定兼容 \n / \r（CRLF/裸 CR）。
+            const buf = carry + dec.decode(value, { stream: true })
+            if (/(?:^|\n|\r)data:/.test(buf)) arm()
+            carry = buf.slice(-6)
+            pump()
+          },
+          (e) => {
+            if (settled) return
+            settled = true
+            clear()
+            try {
+              controller.error(e)
+            } catch {}
+          },
+        )
+      }
+      pump()
+    },
+    cancel(reason) {
+      settled = true
+      clear()
+      try {
+        return reader.cancel(reason).catch(() => {})
+      } catch {
+        return undefined
+      }
+    },
+  })
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers: new Headers(res.headers) })
+}
+
+/** 200 非 SSE：读全文判空 / 判错误信封；正常完成体原样交回。 */
+async function normalize200Json(res) {
+  let text
+  try {
+    // 总时长守卫：头已到但 body 挂死时不能无限等（TTFB 在头到达即解除）
+    text = await readBodyText(res)
+  } catch (e) {
+    if (String(e?.message ?? "").includes("body_read_timeout")) return bodyTimeoutResponse()
+    return errorJson(502, "upstream_read_error", "读取上游响应失败")
+  }
+  if (!text || !text.trim()) return errorJson(502, "empty_content", "上游返回空正文")
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    // 非 JSON 非 SSE 的 200：原样交回（宿主可能有自己的处理）
+    return new Response(text, { status: 200, headers: new Headers(res.headers) })
+  }
+  const errObj = parsed?.error
+  // 成功码认 0 与 200（含字符串 "200"/"0"，skill F3）：{code:"200",message:"success"}
+  // 这类成功信封不是错误，误判 502 会把正常响应当上游故障。
+  const codeNum = parsed?.code != null ? Number(parsed.code) : null
+  const codeOk = codeNum === 0 || codeNum === 200
+  const isErr =
+    (errObj && typeof errObj === "object" && (errObj.message || errObj.code)) ||
+    parsed?.success === false ||
+    (codeNum != null && !codeOk && !Array.isArray(parsed?.choices))
+  if (isErr) {
+    const msg = String(errObj?.message ?? parsed?.message ?? parsed?.msg ?? text).slice(0, 600)
+    const mapped = classifyMessage(msg) || 502
+    return errorJson(mapped, String(errObj?.code ?? parsed?.code ?? "upstream_error"), msg, {
+      "x-trustoken-vendor-status": "200",
+    })
+  }
+  if (Array.isArray(parsed?.choices) && parsed.choices.length === 0 && !parsed?.usage) {
+    return errorJson(502, "empty_content", "上游返回空 choices")
+  }
+  const h = new Headers(res.headers)
+  h.delete("content-length")
+  h.delete("content-encoding")
+  return new Response(text, { status: 200, headers: h })
+}
+
+/**
+ * 上游 Response → 归一后的 Response。
+ * @param {Response} res
+ * @param {{ resend?: () => Promise<Response>, idleMs?: number }} [opts]
+ */
+export async function normalizeUpstream(res, opts = {}) {
+  const status = res?.status
+  if (status === 400 || status === 422 || status === 403) return rewriteRefusal(res, opts)
+  if (status === 200) {
+    const ct = String(res.headers.get("content-type") || "")
+    if (ct.includes("text/event-stream")) return wrapSseWatchdog(res, opts.idleMs ?? IDLE_MS)
+    return normalize200Json(res)
+  }
+  return res
+}

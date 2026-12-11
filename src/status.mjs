@@ -80,6 +80,15 @@ const MONEY =
   /(?:灵石|积分|点数|余额|额度|配额|钱包)[^。．!！\n]{0,10}(?:不足|用尽|耗尽|不够|已用完|为零|为 ?0)|(?:不足|用尽|耗尽|不够)[^。．!！\n]{0,6}(?:灵石|积分|点数|余额|额度)|欠费|请充值|需要充值|充值通道|充值后|insufficient\s+(?:credit|credits|balance|funds?|points?|quota)|(?:credit|credits|balance|funds?|points?|quota)\s+(?:is\s+|are\s+)?(?:insufficient|exhausted|empty|zero|too\s+low)|out\s+of\s+(?:credits?|funds?|points?|balance|quota)|no\s+(?:credits?|balance|quota)(?:\s+(?:left|remaining))?|insufficient_quota|exceeded\s+your\s+current\s+quota/i
 
 /**
+ * 令牌/余额「受限」—— Trustoken 网关对「可用额度不足以支付本次请求预扣费」的原话。
+ * 2026-12-08/09 实测 39 次：`API令牌余额受限，请确认余额是否充足。`（HTTP 403）。
+ * 账号其实还有灵石（实测 90+），只是大上下文请求的预扣费超出余额；小请求照常 200。
+ * 这是额度问题（failCredit：休息账号 + 换号），不是登录失效、不是 WAF。
+ */
+const TOKEN_QUOTA =
+  /API令牌余额受限|令牌余额受限|余额受限|请确认余额是否充足|令牌[^。．!！\n]{0,12}(?:额度|余额)[^。．!！\n]{0,12}(?:受限|不足|用尽|不够)|(?:额度|余额)[^。．!！\n]{0,8}受限/i
+
+/**
  * 上游渠道自己坏了 —— new-api 读到渠道回非 200 时用它自己的话回一条，
  * 真正的错在渠道那边，换一个账号（另一个渠道）大概率就好了。
  */
@@ -145,22 +154,16 @@ export function isModelUnserved(text) {
 }
 
 /**
- * 上游状态码 + 响应体 → 该改成哪个状态码（0 = 原样放行）。
- *
- * 纯函数，测试直接钉它；`rewriteRefusal` 拿它做实际的 Response 改写。
- *
- * @param {number} status 上游状态码
- * @param {string} text   响应体原文（**只在 400/422 时才有**）
- * @returns {0|402|404|429|502}
+ * 纯按错误文案分类（与状态码无关）：钱→402、渠道→502/429/404、模型→404、限流→429。
+ * 0 = 认不出（原样放行）。classifyRefusal 与 200 业务信封归一都复用它，判据只此一份。
  */
-export function classifyRefusal(status, text) {
-  if (status !== 400 && status !== 422) return 0
+export function classifyMessage(text) {
   const t = String(text ?? "")
   if (!t) return 0
   // 顺序即优先级：上下文过长先出局（它可能同时提到 max_tokens / 额度），
   // 然后是钱（渠道错误里若混着厂商的「余额不足」，那是真没钱），再是渠道、模型、限流。
   if (TOO_LONG.test(t)) return 0
-  if (MONEY.test(t)) return 402
+  if (MONEY.test(t) || TOKEN_QUOTA.test(t)) return 402
   if (CHANNEL_DOWN.test(t)) {
     const inner = innerChannelStatus(t)
     // 认不出渠道自己的状态码（`无可用渠道` / `上游错误` 这类没带数字的）→ 仍按渠道故障算。
@@ -170,7 +173,6 @@ export function classifyRefusal(status, text) {
     if (inner === 404) return 404
     if (inner >= 500) return 502
     // 400/422/其它 4xx：渠道拒的是**这条请求**，不是它自己挂了 —— 见顶部 issue #35 那段。
-    // 文案里另有明确语义（模型不存在 / 明说限流）时仍按那一档走，其余原样放行。
     if (MODEL_UNSERVED.test(t)) return 404
     if (RATE_LIMIT.test(t)) return 429
     return 0
@@ -178,6 +180,27 @@ export function classifyRefusal(status, text) {
   if (MODEL_UNSERVED.test(t)) return 404
   if (RATE_LIMIT.test(t)) return 429
   return 0
+}
+
+/**
+ * 上游状态码 + 响应体 → 该改成哪个状态码（0 = 原样放行）。
+ *
+ * 纯函数，测试直接钉它；`rewriteRefusal` 拿它做实际的 Response 改写。
+ *
+ * @param {number} status 上游状态码
+ * @param {string} text   响应体原文（400/422/403 时才有）
+ * @returns {0|402|404|429|502}
+ */
+export function classifyRefusal(status, text) {
+  if (status === 403) {
+    // 403 只在「令牌/余额受限」这类额度文案时翻 402（failCredit：休息账号 + 换号，
+    // 0.1.5560 实测 402 无条件 failCredit、again=无）。其它 403（WAF/风控/权限）
+    // 原样放行交宿主，绝不一律当额度或登录失效（skill §6 / A5）。
+    const t = String(text ?? "")
+    return MONEY.test(t) || TOKEN_QUOTA.test(t) ? 402 : 0
+  }
+  if (status !== 400 && status !== 422) return 0
+  return classifyMessage(text)
 }
 
 const REASON = {
@@ -199,6 +222,48 @@ export function replayableBody(init) {
   return typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer
 }
 
+/** 错误响应体读取的总时长上限：头已到但 body 永久挂死时不能无限等（TTFB 在头到达即解除）。 */
+export const BODY_READ_MS = 30_000
+
+/**
+ * 带总时长守卫地读响应体。超时 → 取消 body 释放连接并抛 body_read_timeout；
+ * 其它读取错误原样抛（不取消，调用方可能还要用原 Response）。
+ * clone=true 时读副本，原 Response 仍可用（不改写就原样交回）。
+ */
+export async function readBodyText(res, { clone = false, ms = BODY_READ_MS } = {}) {
+  const target = clone ? res.clone() : res
+  let timer
+  let timedOut = false
+  try {
+    return await Promise.race([
+      target.text(),
+      new Promise((_res, rej) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          rej(new Error("body_read_timeout"))
+        }, ms)
+      }),
+    ])
+  } catch (e) {
+    if (timedOut) {
+      try {
+        await res.body?.cancel?.()
+      } catch {}
+    }
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 响应体读取超时的 504（kept：不是登录失效，宿主按上游超时重试）。 */
+export function bodyTimeoutResponse() {
+  return new Response(
+    JSON.stringify({ error: { message: `上游响应体读取超时（${BODY_READ_MS}ms）`, type: "upstream_timeout", code: "upstream_timeout" } }),
+    { status: 504, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
+  )
+}
+
 /**
  * 拦截上游响应：只把 400/422 里的「钱 / 渠道 / 模型 / 限流」翻译成 magpie 认的状态码，
  * 其余响应（含所有 2xx 流式响应）**原对象**返回 —— 绝不读干流。
@@ -211,16 +276,18 @@ export function replayableBody(init) {
  */
 export async function rewriteRefusal(res, opts = {}) {
   const status = res?.status
-  if (status !== 400 && status !== 422) return res
+  if (status !== 400 && status !== 422 && status !== 403) return res
   let text
   try {
-    // 只读 400/422 的错误响应体（很小）。clone 之后再读，原 Response 便仍可用，
+    // 只读 400/422/403 的错误响应体（很小）。clone 之后再读，原 Response 便仍可用，
     // 不改写时就把它原样交回去 —— 与 magicrew 的 rewriteCreditRefusal 同一手法。
-    text = await res.clone().text()
-  } catch {
+    // 200 干流绝不在此读（由 relay.mjs 按 content-type 分路）。
+    text = await readBodyText(res, { clone: true })
+  } catch (e) {
+    if (String(e?.message ?? "").includes("body_read_timeout")) return bodyTimeoutResponse()
     return res
   }
-  if (typeof opts.resend === "function" && relayRefusedRequest(text)) {
+  if ((status === 400 || status === 422) && typeof opts.resend === "function" && relayRefusedRequest(text)) {
     // 渠道把这条请求退了：先按原样再问一次（落到另一条路上就过了）。只一发，不循环。
     let again = null
     try {
@@ -228,20 +295,16 @@ export async function rewriteRefusal(res, opts = {}) {
     } catch {
       again = null // 重问自己失败（abort / 网络）就当没问过，按下面的判据走
     }
-    if (again?.ok) {
-      // 原来那条 4xx 的响应不再要了：不取消它，连接会一直挂在池子里
+    if (again) {
+      // 重问结果为准（已在 loader 过同款 TTFB + normalizeUpstream）：成功就用；失败也用
+      // 归一后的真实错误码（403 额度→402、200 错误信封→402/502），不再退回原始渠道 400
+      // 把真因掩盖掉（第一轮头号修复曾在 resend 路径失效）。原 4xx 响应不再要，取消释放连接。
       try {
         await res.body?.cancel?.()
       } catch {
         /* 读完了就取消不了，忽略 */
       }
       return again
-    }
-    // 重问拿到的响应不要了：不取消的话这条连接会一直挂在池子里
-    try {
-      await again?.body?.cancel?.()
-    } catch {
-      /* 已经读过就取消不了，忽略 */
     }
   }
   const mapped = classifyRefusal(status, text)
@@ -252,6 +315,15 @@ export async function rewriteRefusal(res, opts = {}) {
   headers.delete("content-encoding")
   // 排障用：上游原本是几，为什么会走到这一步（magpie 会把响应头透给客户端）
   headers.set("x-trustoken-vendor-status", String(status))
+  if (mapped === 402 && status === 403) {
+    // 说清真因：账号还有灵石，只是本次请求预扣费超出可用余额；不是登录失效。
+    // ⚠ HTTP 头值只能是 ByteString（Latin-1）：中文会被 undici 直接 TypeError，
+    //   整个 403→402 改写就炸了 —— 头用 ASCII，中文细节放 body / 文档。
+    headers.set(
+      "x-trustoken-hint",
+      "pre-charge exceeds available balance (account still has stones); rested as credit and rerouted, no re-login needed",
+    )
+  }
   return new Response(text, {
     status: mapped,
     statusText: REASON[mapped] ?? "",

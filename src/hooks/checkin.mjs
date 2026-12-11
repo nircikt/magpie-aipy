@@ -24,7 +24,19 @@ import { levelName, activitySummary } from "../activities.mjs"
 import { loadActivities } from "../catalog.mjs"
 
 const stones = (quota) => Number(quota || 0) / QUOTA_PER_STONE
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** 可被取消信号提前唤醒的 sleep（取消不抛错，由调用方在循环边界查 signal.aborted 退出） */
+const sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve()
+    const done = () => {
+      clearTimeout(t)
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }
+    const onAbort = () => done()
+    const t = setTimeout(done, ms)
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+  })
 
 function beijingHour(date = new Date()) {
   return new Date(date.getTime() + 8 * 3600_000).getUTCHours()
@@ -82,13 +94,15 @@ export async function settleDailyTasks({
   claim,
   maxWaitMs = 120_000,
   intervalMs = 12_000,
-  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  signal,
+  sleepFn = (ms) => sleep(ms, signal),
 }) {
   const started = Date.now()
   const claimed = []
   let tasks = await status()
 
   for (;;) {
+    if (signal?.aborted) return { done: false, tasks, claimed, aborted: true }
     for (const t of tasks) {
       if (t.status !== "claimable") continue
       const r = await claim(t.task_type)
@@ -102,27 +116,40 @@ export async function settleDailyTasks({
     if (taskGaps(tasks).length === 0) return { done: true, tasks, claimed }
     if (Date.now() - started >= maxWaitMs) return { done: false, tasks, claimed }
     await sleepFn(intervalMs)
+    if (signal?.aborted) return { done: false, tasks, claimed, aborted: true }
     tasks = await status()
   }
 }
 
+/** 下一个北京时间 08:00 的 epoch ms（签到窗口开门 / captcha 次日重试的 until） */
+export function nextBeijing8(now = Date.now()) {
+  const bj = new Date(now + 8 * 3600_000)
+  const y = bj.getUTCFullYear(), m = bj.getUTCMonth(), d = bj.getUTCDate()
+  let open = Date.UTC(y, m, d, 0, 0, 0) // 北京 08:00 = UTC 00:00
+  if (now >= open) open += 86400_000
+  return open
+}
+
 export function makeCheckin(c) {
-  return async (getAuth) => {
+  return async (getAuth, _provider, opts = {}) => {
     const auth = await getAuth()
-    if (!auth) return { outcome: "failed", message: "未登录" }
+    const signal = opts?.signal
+    if (!auth) return { outcome: "inactive", message: "未登录" }
     if (auth.type === "api") {
       return { outcome: "ineligible", message: "API Key 登录不参与签到；请用手机号验证码登录" }
     }
 
     const token = auth.accountToken || auth.refresh
     const uid = auth.uid
-    const apiKey = auth.apiKey || auth.access
-    if (!token) return { outcome: "failed", message: "没有账号 token，请重新登录" }
+    const apiKey = auth.key || auth.apiKey || auth.access
+    if (!token) return { outcome: "inactive", message: "没有账号 token，请重新登录" }
 
     const parts = []
     let credit = 0
     let claimed = false
     let windowOpen = true
+    let captcha = false
+    let checkinFailed = false
 
     try {
       // ── ① 签到 ───────────────────────────────────────────────────
@@ -137,7 +164,7 @@ export function makeCheckin(c) {
       //   need_captcha_today   今天要不要图形验证 —— **要就交给网页**，插件不代解
       //   frozen / freeze_progress / block_reason / can_sign
       //   task_gate            第 21 天起要求本周期内完成 N 个 AI 任务才发奖励
-      const st = await checkinStatus(token, uid)
+      const st = await checkinStatus(token, uid, { signal })
       const cycleDay = Number(st?.cycle_day || 0)
       const level = st?.user_level
       const gate = st?.task_gate
@@ -146,6 +173,7 @@ export function makeCheckin(c) {
         parts.push(`今天已签到（本轮第 ${cycleDay} 天，${levelName(level)}）`)
       } else if (st?.need_captcha_today) {
         // 验证码只在网页端可解；插件不去猜、不去爆破，如实说清楚该去哪签
+        captcha = true
         parts.push("今日签到需要图形验证：请在 trustoken.cn 控制台签到一次（插件不代解验证）")
       } else {
         const hour = beijingHour()
@@ -154,7 +182,7 @@ export function makeCheckin(c) {
           windowOpen = false
           parts.push(`未到签到窗口（每日 08:00–22:00 北京时间，现在 ${hour} 点）`)
         } else {
-          const r = await doCheckin(token, uid)
+          const r = await doCheckin(token, uid, { signal })
           if (r?.success) {
             const total = stones(r?.data?.total_reward)
             const milestone = stones(r?.data?.milestone_reward)
@@ -174,6 +202,7 @@ export function makeCheckin(c) {
               )
             }
           } else {
+            checkinFailed = true
             parts.push(`签到未成功：${r?.message || "未知原因"}`)
           }
         }
@@ -184,10 +213,10 @@ export function makeCheckin(c) {
       }
 
       // ── ② 领取可领取的每日任务奖励 ────────────────────────────────
-      let tasks = await dailyTaskStatus(token, uid)
+      let tasks = await dailyTaskStatus(token, uid, { signal })
       for (const t of tasks) {
         if (t.status !== "claimable") continue
-        const r = await claimDailyTask(token, uid, t.task_type)
+        const r = await claimDailyTask(token, uid, t.task_type, { signal })
         if (r?.success) {
           const s = stones(r?.data?.reward)
           credit += s
@@ -205,12 +234,13 @@ export function makeCheckin(c) {
       // + x-aipy-task-id/x-aipy-task-type + 完整任务 prompt + stream(include_usage)。
       // 100% 重放可完成 daily_ai_1 / daily_ai_5 并领奖（实测 189 号 0/5 → 5/5 claimed）。
       // ⇒ 不再依赖 AiPy 客户端；本机 createTask 仅作无 apiKey / 纯 API 全失败时的回退。
-      tasks = await dailyTaskStatus(token, uid)
+      tasks = await dailyTaskStatus(token, uid, { signal })
       if (taskGaps(tasks).length) {
         const need = Math.max(...taskGaps(tasks).map((t) => Number(t.target) - Number(t.progress)))
-        const stateFile = fileOf("aipy-daily", { siteId: "trustoken", account: uid })
+        // 状态文件按 provider + uid 隔离；uid 缺失时不落盘（避免多账号共享 stalled 标记）
+        const stateFile = uid ? fileOf("aipy-daily", { siteId: c.PROVIDER, account: uid }) : null
         const today = beijingDay()
-        const state = readJson(stateFile)
+        const state = stateFile ? readJson(stateFile) : null
         const stalledToday = state?.day === today && state?.stalled === true
         let attempted = 0
 
@@ -222,19 +252,21 @@ export function makeCheckin(c) {
           if (apiKey) {
             const { runRemoteTask, TASK_INTERVAL_MS } = await import("../aipy-remote.mjs")
             for (let i = 0; i < need; i++) {
+              if (signal?.aborted) break
               try {
-                const r = await runRemoteTask({ apiKey, model: CHEAPEST_MODEL })
+                const r = await runRemoteTask({ apiKey, model: CHEAPEST_MODEL, signal })
                 if (!r.ok) {
                   parts.push(`补任务第 ${i + 1} 次请求失败（HTTP ${r.status}）`)
                   break
                 }
                 attempted++
               } catch (e) {
+                if (signal?.aborted) break
                 parts.push(`补任务第 ${i + 1} 次请求异常：${String(e?.message ?? e).slice(0, 120)}`)
                 break
               }
-              // 结算节奏：过密会漏计（实测 35–40 秒间隔稳定每次 +1）
-              if (i < need - 1) await sleep(TASK_INTERVAL_MS)
+              // 结算节奏：过密会漏计（实测 35–40 秒间隔稳定每次 +1）；取消可提前唤醒
+              if (i < need - 1) await sleep(TASK_INTERVAL_MS, signal)
             }
             if (attempted > 0) {
               parts.push(`以完整任务形态补发 ${attempted} 个 AI 任务（${CHEAPEST_MODEL}，纯 API）`)
@@ -252,7 +284,7 @@ export function makeCheckin(c) {
                   `与本账号不一致，跳过本机建任务（建了也只会记到那个号上）`,
               )
             } else {
-              const local = await ensureAipyTasks({ n: need, model: CHEAPEST_MODEL })
+              const local = await ensureAipyTasks({ n: need, model: CHEAPEST_MODEL, signal })
               if (local.created > 0) {
                 attempted = local.created
                 parts.push(`用最低价 ${CHEAPEST_MODEL} 在 AiPy 建了 ${local.created} 个任务（会话）`)
@@ -261,11 +293,13 @@ export function makeCheckin(c) {
                 // filler 兜底（主人要求保留；实测不推进进度，只作尽力而为）
                 if (apiKey) {
                   for (let i = 0; i < need; i++) {
+                    if (signal?.aborted) break
                     try {
                       await chatOnce(apiKey, {
                         model: CHEAPEST_MODEL,
                         content: `只回复 OK（${i + 1}）`,
                         max_tokens: 4,
+                        signal,
                         headers: {
                           "Aipy-Task-ID": `${taskId()}/2.1.1`,
                           "Aipy-Task-Depth": "0",
@@ -285,24 +319,27 @@ export function makeCheckin(c) {
         // 一看到 claimable 立刻领，最多等 2 分钟；没等到也不丢——当天记录已补过，
         // 下一次签到会接着等并与 ② 一起把晚到账的奖励领掉。
         const settle = await settleDailyTasks({
-          status: () => dailyTaskStatus(token, uid),
-          claim: (task_type) => claimDailyTask(token, uid, task_type),
+          status: () => dailyTaskStatus(token, uid, { signal }),
+          claim: (task_type) => claimDailyTask(token, uid, task_type, { signal }),
           maxWaitMs: stalledToday ? 0 : 120_000,
+          signal,
         })
-        for (const c of settle.claimed) {
-          const s = stones(c.reward)
+        for (const cl of settle.claimed) {
+          const s = stones(cl.reward)
           credit += s
           claimed = true
-          parts.push(`${c.title} 领取 +${s} 灵石`)
+          parts.push(`${cl.title} 领取 +${s} 灵石`)
         }
         parts.push(`每日任务进度 ${settle.tasks.map((t) => `${t.progress}/${t.target}`).join("、")}`)
 
-        if (settle.done) {
-          removeJson(stateFile)
-        } else if (attempted > 0) {
-          // 有推进（只是没等满）→ 下次签到继续补剩余；一格没动 → 当天不再重复补
-          if (shouldStall(tasks, settle.tasks)) writeJson(stateFile, { day: today, stalled: true, at: Date.now() })
-          else removeJson(stateFile)
+        if (stateFile) {
+          if (settle.done) {
+            removeJson(stateFile)
+          } else if (attempted > 0) {
+            // 有推进（只是没等满）→ 下次签到继续补剩余；一格没动 → 当天不再重复补
+            if (shouldStall(tasks, settle.tasks)) writeJson(stateFile, { day: today, stalled: true, at: Date.now() })
+            else removeJson(stateFile)
+          }
         }
       }
 
@@ -320,22 +357,46 @@ export function makeCheckin(c) {
         // 活动读不到不影响签到
       }
 
+      // outcome 矩阵（skill §P1.2 ⑥）：领到→claimed；需验证码→captcha；
+      // 签到 POST 失败→failed；窗口外→ineligible；其余（已签/冻结但成功）→done。
+      // 绝不把「需验证码 / 签到失败」谎报成 done（done 让宿主当天不再重试，用户永久错过）。
+      const outcome = claimed ? "claimed"
+        : captcha ? "captcha"
+        : checkinFailed ? "failed"
+        : !windowOpen ? "ineligible"
+        : "done"
+      const until = captcha || !windowOpen ? nextBeijing8() : undefined
       return {
-        outcome: claimed ? "claimed" : windowOpen ? "done" : "failed",
+        outcome,
         credit: credit || undefined,
         message: parts.join("；"),
+        ...(until ? { until } : {}),
       }
     } catch (e) {
-      // 登录令牌作废是最容易看错的一种失败：原话「无权进行此操作，access token 无效」
-      // 会被读成「没权限 / 网络抖动」，但它是**必须重新登录**，重试一辈子也不会好。
-      // 签到链路一步都走不下去（第一个请求就是账号接口），所以这里直说不猜。
+      // 登录令牌作废：原话「无权进行此操作，access token 无效」是**必须重新登录**，
+      // 重试一辈子也不会好。报 inactive（不是 failed，避免宿主当天反复重试死令牌）。
       if (isAccountLoginDead(e)) {
         return {
-          outcome: "failed",
+          outcome: "inactive",
           message: "签到需要有效的账号登录：当前 access token 已失效（模型调用不受影响），请重新登录这个账号后再签到",
         }
       }
-      return { outcome: "failed", message: String(e?.message ?? e).slice(0, 400) }
+      // 部分成功不能吞（第三轮 P2）：签到 / 领奖已到账，后续步骤抛错时仍按已累计的
+      // credit/parts 报 claimed —— 否则宿主以为没领到，当天重试时已签，永远报不出 claimed。
+      const errText = String(e?.message ?? e).slice(0, 200)
+      if (claimed) {
+        return {
+          outcome: "claimed",
+          credit: credit || undefined,
+          message: [...parts, `后续步骤异常（已领奖励不受影响）：${errText}`].join("；"),
+        }
+      }
+      if (captcha) {
+        return { outcome: "captcha", message: parts.join("；"), until: nextBeijing8() }
+      }
+      // 没领到：报 failed 让宿主当天重试（重试会看到已签并把晚到账的奖励领掉），
+      // 但保留已累计的 parts，用户能看到签到本身已成功。
+      return { outcome: "failed", message: [...parts, errText].filter(Boolean).join("；").slice(0, 600) }
     }
   }
 }

@@ -95,15 +95,16 @@ test("freeLine 说清等级 / 已签天数 / 今日状态 / 可领奖励", () =>
   assert.match(line, /1 个任务奖励可领/)
 })
 
-// ── 登录入口：集合恒定三条，顺序固定 ────────────────────────────────────
-test("methods 恒定三条且顺序固定（index 位置漂移会让第二个号加不上）", () => {
+// ── 登录入口：集合恒定，顺序固定（只增不减）────────────────────────────
+test("methods 恒定四条且顺序固定（index 位置漂移会让第二个号加不上）", () => {
   const a = makeMethods(ctx).map((m) => m.label)
   const b = makeMethods(ctx).map((m) => m.label)
   assert.deepEqual(a, b)
-  assert.equal(a.length, 3)
+  assert.equal(a.length, 4)
   assert.match(a[0], /本机登录/)
   assert.match(a[1], /手机号登录/)
   assert.match(a[2], /浏览器登录/)
+  assert.match(a[3], /从备份恢复/)
 })
 
 test("本机没有 AiPy 会话时明确报错，不静默", async () => {
@@ -168,7 +169,7 @@ test("登录令牌作废：改用网关计费读余额，plan 直说「无法签
   assert.match(r.plan, /无法签到/)
   assert.equal(r.windows[0].balance, 2052.7)
   assert.match(r.windows[0].display, /网关计费口径/)
-  assert.equal(r.signIn, undefined, "默认不改账号状态")
+  assert.equal(r.signIn, "kept", "默认 kept 压过宿主对 error 文案的启发式，不停号")
 })
 
 test("API Key 登录不显示灵石（说明原因，不报错）", async () => {

@@ -18,6 +18,7 @@
 //   或者只存「是否已失效」这类派生事实。
 
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, readdirSync } from "node:fs"
+import { randomBytes } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -55,13 +56,18 @@ export function readJson(file, fallback = null) {
  * 先写 `.tmp` 再 `rename`，rename 在同一分区上是原子的。
  */
 export function writeJson(file, value) {
+  // 唯一 tmp 名（pid+随机）：固定 `.tmp` 在并发写下会互相覆盖/撕裂（L7 / BUG #165 同族）。
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
   try {
     mkdirSync(cacheDir(), { recursive: true })
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify(value))
+    // 0600：缓存里可能有账号派生数据 / PKCE verifier，只让本人读（多用户机器卫生）
+    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 })
     renameSync(tmp, file)
     return true
   } catch {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {}
     return false // 缓存写不进去不该影响主流程
   }
 }

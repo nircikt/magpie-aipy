@@ -1,33 +1,76 @@
 // ⑦ provider.models(provider, { auth }) —— 每账号的模型目录
 //
 // 三态降级（见 src/models.mjs 文件头）：
-//   ① /v1/models 整个失败 → 退回静态表 + 价格表（不返回空表）
+//   ① /v1/models 整个失败 / 空 → 退回静态表 + 价格表，并打 magpie.fellBack 标记
+//      （宿主据此按失败 TTL 重试、不当权威实时目录，skill §P1.2 ⑦）
 //   ② 单条缺字段 → 静态表补齐（补不了的不列）
-//   ③ 登录失效 → 这里不抛：模型目录是尽力而为，401 也可能只是网关抖动，
-//      真失效由 refresh 钩子（探 /v1/models）判定，别让 chat 跟着停
+//   ③ 登录失效 → 这里不抛：模型目录是尽力而为，真失效由 refresh 钩子判定
+//
+// 目录缓存：成功 10min / 失败 30s + inflight 去重，挂 globalThis 跨网关/GUI 多实例共享
+// （陷阱 #90：两份模块各拉一次 /v1/models 是纯浪费）。
 
+import { createHash } from "node:crypto"
 import { fetchV1Models } from "../api.mjs"
 import { mergeModels, offlineCatalog } from "../models.mjs"
 import { loadPricing } from "../catalog.mjs"
 
+const OK_TTL = 10 * 60_000
+const FAIL_TTL = 30_000
+const FB = Symbol.for("magpie.fellBack")
+const modelsState = () => {
+  const k = Symbol.for("magpie-aipy.models-cache.v1")
+  return (globalThis[k] ??= { cache: new Map(), inflight: new Map() })
+}
+const markFellBack = (o) => {
+  try {
+    o[FB] = true
+  } catch {}
+  return o
+}
+
 export function makeModels(c, deps = {}) {
   const pricing = deps.loadPricing ?? (() => loadPricing())
-  const readModels = deps.readModels ?? ((apiKey) => fetchV1Models(apiKey))
+  const readModels = deps.readModels ?? ((apiKey, o) => fetchV1Models(apiKey, o))
+  // 注入依赖（离线测试）→ 实例本地缓存；生产无注入 → globalThis 共享
+  const injected = !!(deps.loadPricing || deps.readModels)
+  const localState = injected ? { cache: new Map(), inflight: new Map() } : null
 
-  return async (_provider, { auth } = {}) => {
+  return async (_provider, { auth, signal } = {}) => {
     const priceMap = await pricing().catch(() => new Map())
-    const fallback = offlineCatalog(priceMap)
-    if (!auth) return fallback
-
-    const apiKey = auth.type === "api" ? auth.key : auth.apiKey || auth.access
+    const fallback = markFellBack(offlineCatalog(priceMap))
+    const apiKey = auth ? auth.key || auth.apiKey || auth.access : ""
     if (!apiKey) return fallback
 
-    try {
-      const live = await readModels(apiKey)
-      if (!live.length) return fallback
-      return { ...mergeModels(live, priceMap) }
-    } catch {
-      return fallback
-    }
+    const fp = createHash("sha256").update(String(apiKey)).digest("hex").slice(0, 24)
+    const st = localState ?? modelsState()
+    const hit = st.cache.get(fp)
+    if (hit && Date.now() - hit.at < (hit.ok ? OK_TTL : FAIL_TTL)) return hit.value
+    if (st.inflight.has(fp)) return st.inflight.get(fp)
+
+    const p = (async () => {
+      try {
+        let value, ok
+        try {
+          const live = await readModels(apiKey, { signal })
+          if (live.length) {
+            value = { ...mergeModels(live, priceMap) }
+            ok = true
+          } else {
+            value = fallback
+            ok = false
+          }
+        } catch {
+          value = fallback
+          ok = false
+        }
+        st.cache.set(fp, { at: Date.now(), ok, value })
+        if (st.cache.size > 64) st.cache.delete(st.cache.keys().next().value)
+        return value
+      } finally {
+        st.inflight.delete(fp)
+      }
+    })()
+    st.inflight.set(fp, p)
+    return p
   }
 }

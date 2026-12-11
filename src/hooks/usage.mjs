@@ -12,6 +12,7 @@
 // 登录令牌失效时的降级路径保留（见下）：账号接口读不到就改用网关计费读余额，
 // 并在 plan 上直说「无法签到」—— 不假装一切正常，也不把还能跑模型的号停掉。
 
+import { createHash } from "node:crypto"
 import { fetchSelf, fetchBillingBalance, isAccountLoginDead, checkinStatus, dailyTaskStatus } from "../api.mjs"
 import { markReloginOn } from "../flags.mjs"
 import { QUOTA_PER_STONE } from "../context.mjs"
@@ -22,6 +23,16 @@ import { loadLevels } from "../catalog.mjs"
 /** 登录令牌已死时的定性文案：说清「什么坏了 / 什么没坏 / 要做什么」 */
 export const LOGIN_DEAD_HINT =
   "登录令牌已失效（模型调用不受影响）；签到、活动与账号接口需要重新登录这个账号"
+
+/** 成功缓存 60s / 失败 5s（skill §4）；挂 globalThis 跨网关/GUI 多实例共享 */
+const USAGE_OK_TTL = 60_000
+const USAGE_FAIL_TTL = 5_000
+const usageState = () => {
+  const k = Symbol.for("magpie-aipy.usage-cache.v1")
+  return (globalThis[k] ??= { cache: new Map(), inflight: new Map() })
+}
+const fpOf = (token, apiKey) =>
+  createHash("sha256").update(`${token || ""}|${apiKey || ""}`).digest("hex").slice(0, 24)
 
 /**
  * 失败原因 → 卡片上的 error 文案。
@@ -59,70 +70,81 @@ export function freeLine({ checkedIn, cycleDay, level, tasks }) {
 
 export function makeUsage(c, deps = {}) {
   // 依赖可注入：离线测试不该打真上游
-  const readSelf = deps.fetchSelf ?? ((token, uid) => fetchSelf(token, uid))
-  const readBilling = deps.fetchBilling ?? ((apiKey) => fetchBillingBalance(apiKey))
-  const readCheckin = deps.fetchCheckin ?? ((token, uid) => checkinStatus(token, uid))
-  const readTasks = deps.fetchTasks ?? ((token, uid) => dailyTaskStatus(token, uid))
+  const readSelf = deps.fetchSelf ?? ((token, uid, o) => fetchSelf(token, uid, o))
+  const readBilling = deps.fetchBilling ?? ((apiKey, o) => fetchBillingBalance(apiKey, o))
+  const readCheckin = deps.fetchCheckin ?? ((token, uid, o) => checkinStatus(token, uid, o))
+  const readTasks = deps.fetchTasks ?? ((token, uid, o) => dailyTaskStatus(token, uid, o))
   const readLevels = deps.loadLevels ?? (() => loadLevels())
 
   // 开关读不到就当关：默认绝不改账号状态
   const optionOf = deps.option ?? ((key) => markReloginOn(c.PROVIDER))
 
-  return async (getAuth) => {
-    const auth = await getAuth()
-    if (!auth) return { error: "未登录", windows: [] }
+  // 注入了依赖（离线测试）→ 实例本地缓存，避免跨测试同凭据串缓存；
+  // 生产 makeUsage(c) 无注入 → globalThis 共享（跨网关/GUI 多实例，陷阱 #90）。
+  const injected = !!(deps.fetchSelf || deps.fetchBilling || deps.fetchCheckin || deps.fetchTasks || deps.loadLevels || deps.option)
+  const localState = injected ? { cache: new Map(), inflight: new Map() } : null
+
+  /** 真正读额度。任何失败都返回带 signIn:"kept" 的结果，绝不裸抛 / 绝不让 error 文案触发标记。 */
+  async function compute(auth, signal) {
+    if (!auth) return { error: "未登录", windows: [], signIn: "kept" }
     if (auth.type === "api") {
       return {
         error: "API Key 登录看不到灵石余额；用手机号登录可显示签到、任务与活动",
         windows: [],
+        signIn: "kept",
       }
     }
 
     const token = auth.accountToken || auth.refresh
-    const apiKey = auth.apiKey || (auth.type === "oauth" ? auth.access : "")
+    const apiKey = auth.key || auth.apiKey || (auth.type === "oauth" ? auth.access : "")
     /** 第一段（账号接口）的失败原因：决定第二段之后卡片上写什么 */
     let loginError = token ? null : new Error("没有账号 token，请重新登录")
 
-    if (!token && !apiKey) return { error: "没有账号 token，请重新登录", windows: [] }
+    if (!token && !apiKey) return { error: "没有账号 token，请重新登录", windows: [], signIn: "kept" }
 
     // ── ① 首选：账号接口（权威口径，带 used_quota） ──────────────────
     if (token) {
       try {
-        const self = await readSelf(token, auth.uid)
-        const stones = Number(self?.quota || 0) / QUOTA_PER_STONE
-        const used = Number(self?.used_quota || 0) / QUOTA_PER_STONE
+        const self = await readSelf(token, auth.uid, { signal })
+        // 厂商没报 quota（null/缺字段/坏值）绝不填 0 当空号（skill §4 铁律②）：
+        // 降级到网关计费；都没有就报未知，不构造 balance:0 窗口。
+        if (self && Number.isFinite(Number(self.quota))) {
+          const stones = Number(self.quota) / QUOTA_PER_STONE
+          const used = Number.isFinite(Number(self.used_quota)) ? Number(self.used_quota) / QUOTA_PER_STONE : 0
 
-        // 签到 / 任务 / 等级是「锦上添花」：任何一步失败都不影响余额这条主线
-        let badge = ""
-        let extra = ""
-        try {
-          const [st, tasks, levels] = await Promise.all([
-            readCheckin(token, auth.uid).catch(() => null),
-            readTasks(token, auth.uid).catch(() => []),
-            readLevels().catch(() => []),
-          ])
-          if (st) {
-            badge = freeLine({
-              checkedIn: st.checked_in_today === true,
-              cycleDay: st.cycle_day,
-              level: st.user_level,
-              tasks,
-            })
-            if (st.frozen) extra = " · 签到奖励已冻结（完成 AI 任务解锁）"
-            if (st.need_captcha_today) extra += " · 今日签到需图形验证，请在网页签到"
-            const gate = st.task_gate
-            if (gate?.required && !gate.passed) extra += ` · 任务门槛 ${gate.done}/${gate.need}`
-            if (levels.length > 1) extra += ` · 等级 ${levelName(st.user_level)}`
+          // 签到 / 任务 / 等级是「锦上添花」：任何一步失败都不影响余额这条主线
+          let badge = ""
+          let extra = ""
+          try {
+            const [st, tasks, levels] = await Promise.all([
+              readCheckin(token, auth.uid, { signal }).catch(() => null),
+              readTasks(token, auth.uid, { signal }).catch(() => []),
+              readLevels().catch(() => []),
+            ])
+            if (st) {
+              badge = freeLine({
+                checkedIn: st.checked_in_today === true,
+                cycleDay: st.cycle_day,
+                level: st.user_level,
+                tasks,
+              })
+              if (st.frozen) extra = " · 签到奖励已冻结（完成 AI 任务解锁）"
+              if (st.need_captcha_today) extra += " · 今日签到需图形验证，请在网页签到"
+              const gate = st.task_gate
+              if (gate?.required && !gate.passed) extra += ` · 任务门槛 ${gate.done}/${gate.need}`
+              if (levels.length > 1) extra += ` · 等级 ${levelName(st.user_level)}`
+            }
+          } catch {
+            // 静默：额度条不因为签到接口抖动而报错
           }
-        } catch {
-          // 静默：额度条不因为签到接口抖动而报错
-        }
 
-        const plan = [stones > 0 ? "灵石制" : "已耗尽", badge].filter(Boolean).join(" · ")
-        return buildUsage({
-          plan: plan.slice(0, 120),
-          windows: [walletWindow({ stones, used, extra })],
-        })
+          const plan = [stones > 0 ? "灵石制" : "已耗尽", badge].filter(Boolean).join(" · ")
+          return buildUsage({
+            plan: plan.slice(0, 120),
+            windows: [walletWindow({ stones, used, extra })],
+          })
+        }
+        loginError = new Error("账号接口未返回 quota 字段")
       } catch (e) {
         loginError = e
       }
@@ -131,7 +153,7 @@ export function makeUsage(c, deps = {}) {
     // ── ② 降级：网关计费（apiKey 永久，模型调用也靠它） ──────────────
     if (apiKey) {
       try {
-        const b = await readBilling(apiKey)
+        const b = await readBilling(apiKey, { signal })
         const dead = isAccountLoginDead(loginError)
         const plan = `${b.stones > 0 ? "灵石制" : "已耗尽"}${dead ? " · 无法签到" : ""}`
         return buildUsage({
@@ -145,13 +167,47 @@ export function makeUsage(c, deps = {}) {
           ],
           // 开关开 = 换成官方的「登录已失效，点此重新登录」按钮。
           // 代价：标记后 magpie 在重新登录前不再用这个号（模型调用其实还好的），所以默认关。
-          ...(dead && optionOf("mark-relogin") === true ? { signIn: "expired" } : {}),
+          // 开关关 = 显式 kept，压过宿主对 error 文案的「重新登录」启发式（A1：默认不停号）。
+          ...(dead && optionOf("mark-relogin") === true ? { signIn: "expired" } : { signIn: "kept" }),
         })
       } catch (e) {
         if (!isAccountLoginDead(loginError)) loginError = e
       }
     }
 
-    return { error: usageErrorText(loginError), windows: [] }
+    return { error: usageErrorText(loginError), windows: [], signIn: "kept" }
+  }
+
+  return async (getAuth, _provider, opts = {}) => {
+    const auth = await getAuth()
+    const signal = opts?.signal
+    const token = auth?.accountToken || auth?.refresh || ""
+    const apiKey = auth?.key || auth?.apiKey || auth?.access || ""
+    // 未登录 / API Key / 无任何令牌：即时返回，不走缓存与单飞
+    if (!auth || auth.type === "api" || (!token && !apiKey)) return compute(auth, signal)
+
+    const fp = fpOf(token, apiKey)
+    const st = localState ?? usageState()
+    const hit = st.cache.get(fp)
+    if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL : USAGE_FAIL_TTL)) return hit.value
+    if (st.inflight.has(fp)) return st.inflight.get(fp)
+
+    const p = (async () => {
+      try {
+        const value = await compute(auth, signal)
+        // 单飞共享首个调用者的 signal：它被取消时结果可能是 AbortError 兜底 ——
+        // 不落缓存，免得一次取消把同凭据所有调用者的额度条毒化 5 秒。
+        if (!signal?.aborted) {
+          const ok = Array.isArray(value?.windows) && value.windows.length > 0 && !value?.error
+          st.cache.set(fp, { at: Date.now(), ok, value })
+          if (st.cache.size > 64) st.cache.delete(st.cache.keys().next().value)
+        }
+        return value
+      } finally {
+        st.inflight.delete(fp)
+      }
+    })()
+    st.inflight.set(fp, p)
+    return p
   }
 }

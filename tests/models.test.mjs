@@ -66,6 +66,6 @@ test("entryFor 只给实测过 rate 的模型写 rate", () => {
   const measured = entryFor("qwen3.8-flash", "Qwen 3.8 Flash", true, { pricing: PRICING })
   assert.equal(measured.rate, 0.7471) // src/rates.mjs 实测
   const unknown = entryFor("glm-4.7", "GLM 4.7", false, { pricing: pricingIndex([{ model_name: "glm-4.7", model_ratio: 37.5, model_price: 0 }]) })
-  assert.equal(unknown.rate, 0.75, "同档位按 0.75 计")
+  assert.equal(unknown.rate, undefined, "没量过的不写 rate —— 不让路由权重吃一个猜出来的数（A6/A9）")
 })
 

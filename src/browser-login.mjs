@@ -366,6 +366,11 @@ export async function launchLoginWindow(url, { timeoutMs = 20_000 } = {}) {
   let ready = false
   while (Date.now() < deadline) {
     if (spawnError) {
+      try { child.kill() } catch {}
+      // 启动失败也要清 profile，否则 %TEMP% 泄漏目录（A8）
+      for (let i = 0; i < 5; i++) {
+        try { rmSync(dir, { recursive: true, force: true }); break } catch { await sleep(300) }
+      }
       throw new Error(
         `浏览器进程启动失败（${cand.name}）：${spawnError.message}。` +
           `检查环境变量 MAGPIE_LINGXI_BROWSER / MAGPIE_TRUSTOKEN_BROWSER 指向的路径是否正确。`,
@@ -381,6 +386,9 @@ export async function launchLoginWindow(url, { timeoutMs = 20_000 } = {}) {
   }
   if (!ready) {
     try { child.kill() } catch {}
+    for (let i = 0; i < 5; i++) {
+      try { rmSync(dir, { recursive: true, force: true }); break } catch { await sleep(300) }
+    }
     throw new Error(`浏览器没有起来（${cand.name} 的调试端口 ${port} 连不上）`)
   }
 
@@ -406,11 +414,14 @@ export async function launchLoginWindow(url, { timeoutMs = 20_000 } = {}) {
     )
   }
 
-  async function waitForLogin({ timeout = 300_000 } = {}) {
+  async function waitForLogin({ timeout = 300_000, signal } = {}) {
     const end = Date.now() + timeout
     let seenUser = ""
     let uaChecked = false
     while (Date.now() < end) {
+      // 宿主取消登录即停：不然窗口已被 loginCallback 关掉，这里还会空轮询满 5 分钟，
+      // 让 auto callback 的 Promise 一直挂着（取消形同虚设）。
+      if (signal?.aborted) throw new Error("登录已取消")
       try {
         const page = await pageTarget()
         if (page?.webSocketDebuggerUrl) {

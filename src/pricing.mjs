@@ -41,6 +41,11 @@ export function pricingIndex(list) {
     if (!id) continue
     const ratio = num(raw.model_ratio)
     const price = num(raw.model_price)
+    // 「免费」必须厂商两项都明确报了有限数字且都为 0；缺字段/null/坏值 ≠ 声明 0，
+    // 否则新上架未标价模型会被误标免费（skill §5：free 只认厂商声明）。
+    const explicitlyPriced =
+      raw.model_ratio != null && raw.model_price != null &&
+      Number.isFinite(Number(raw.model_ratio)) && Number.isFinite(Number(raw.model_price))
     out.set(id, {
       id,
       ratio,
@@ -48,8 +53,8 @@ export function pricingIndex(list) {
       quotaType: num(raw.quota_type),
       completionRatio: num(raw.completion_ratio) || 1,
       groups: Array.isArray(raw.enable_groups) ? raw.enable_groups.map(String) : [],
-      // ① 厂商自己的口径：两项都为 0 才是免费
-      free: ratio === 0 && price === 0,
+      // ① 厂商自己的口径：两项都明确报 0 才是免费
+      free: explicitlyPriced && ratio === 0 && price === 0,
     })
   }
   return out

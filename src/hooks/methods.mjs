@@ -1,8 +1,9 @@
-// ② auth.methods[] —— 登录 / 添加账号的入口，**恒定三条**（顺序永不变化）
+// ② auth.methods[] —— 登录 / 添加账号的入口，**恒定四条**（顺序永不变化）
 //
 //   ① 本机登录（读取 AiPy 会话）   —— 点一下把 AiPy Pro 客户端里已登录的号导入
 //   ② 手机号登录（弹窗）           —— 受控浏览器完成手机号 / 微信 / 密码登录，插件回收 token
 //   ③ 浏览器登录（微信扫码 / 密码） —— 不预设手机号，受控浏览器打开官方登录页，任意方式登录后自动导入
+//   ④ 从备份恢复账号               —— 宿主抹库 / 换机后，从 ~/.cache/magpie 的自持备份一键找回
 //
 // 为什么入口集合必须恒定：magpie 的登录页按 methods 的**位置**（渲染时的 index）回调插件，
 // 而插件每次 providers RPC 都现算列表。集合一旦按「有没有账号」收缩，点第 2 条会错配到
@@ -23,10 +24,47 @@ import { launchLoginWindow, aipyUserAgent, pickSessionCookie } from "../browser-
 import { fileOf, readJson, writeJson, removeJson } from "../store.mjs"
 import { readTrustokenToken } from "../aipy-local.mjs"
 import { execFileSync } from "node:child_process"
+import { writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { inviteToUse, rollInvite, isKnownAccount } from "../invite.mjs"
 import { pickGroup, saveGroup } from "../header-groups.mjs"
 
 const LOGIN_PAGE = "https://www.trustoken.cn/login"
+
+// ── 自持凭据备份（skill B1）──────────────────────────────────────────
+// 宿主重启抹库（BUG #5 / H2）后能一键恢复。只写 ~/.cache/magpie，0600。
+// apiKey 永久，备份的主要价值是 accountToken/uid/username 这些宿主可能丢的字段。
+function backupDir() {
+  return join(homedir(), ".cache", "magpie")
+}
+function backupAuth(uid, record) {
+  try {
+    mkdirSync(backupDir(), { recursive: true })
+    const f = join(backupDir(), `aipy-auth-${String(uid || "unknown")}.json`)
+    writeFileSync(f, JSON.stringify({ ...record, type: "oauth", backedUpAt: Date.now() }), { mode: 0o600 })
+  } catch {
+    // 备份写不进去不影响登录
+  }
+}
+/** 读最新一份备份（按 backedUpAt / mtime）；没有返回 null */
+export function readNewestBackup(dir = backupDir()) {
+  try {
+    const files = readdirSync(dir).filter((f) => /^aipy-auth-.*\.json$/.test(f))
+    let best = null
+    for (const f of files) {
+      try {
+        const v = JSON.parse(readFileSync(join(dir, f), "utf8"))
+        if (!v?.apiKey && !v?.access) continue
+        const at = Number(v.backedUpAt || 0)
+        if (!best || at > best.at) best = { at, record: v }
+      } catch {}
+    }
+    return best?.record ?? null
+  } catch {
+    return null
+  }
+}
 
 /** 把文本写进系统剪贴板（尽力而为，失败一律吞掉）。三个平台各一条官方命令。 */
 function copyText(text) {
@@ -55,6 +93,33 @@ function copyText(text) {
 
 function maskPhone(p) {
   return String(p || "").replace(/^(\d{3})\d{4}(\d{4})$/, "$1****$2")
+}
+
+/**
+ * 受控浏览器登录的 auto callback 包装：接 {signal}（契约第二参），宿主取消即关窗，
+ * 不让窗口/profile 在取消后再挂 5 分钟（A4）。run 负责真正登录链路。
+ */
+export function loginCallback(win, run) {
+  return async ({ signal } = {}) => {
+    if (signal?.aborted) {
+      await win.close().catch(() => {})
+      return { type: "failed", error: "登录已取消" }
+    }
+    const onAbort = () => {
+      win.close().catch(() => {})
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    try {
+      // 把 signal 交给 run：waitForLogin 据此提前退出，取消不再空挂 5 分钟
+      return await run(signal)
+    } catch (e) {
+      if (signal?.aborted) return { type: "failed", error: "登录已取消" }
+      return { type: "failed", error: String(e?.message ?? e).slice(0, 500) }
+    } finally {
+      signal?.removeEventListener?.("abort", onAbort)
+      await win.close().catch(() => {})
+    }
+  }
 }
 
 /**
@@ -89,8 +154,9 @@ async function completeSignIn(c, data, meta = {}) {
     // 分组缓存写不进去不影响登录
   }
 
-  return {
+  const record = {
     type: "success",
+    key: apiKey,
     access: apiKey,
     refresh: data?.refresh_token ?? data?.refreshToken ?? access,
     expires: Date.now() + Math.max(3_600, expiresIn) * 1000,
@@ -101,6 +167,8 @@ async function completeSignIn(c, data, meta = {}) {
     username: phone,
     quota: self?.quota,
   }
+  backupAuth(uid, record)
+  return record
 }
 
 export function makeMethods(c, deps = {}) {
@@ -114,8 +182,9 @@ export function makeMethods(c, deps = {}) {
   } = deps
 
   const localLogin = {
-    type: "api",
-    keyless: true,
+    // 与另两条一致用 oauth：宿主按 method type 落库，api 型会让 usage 走「API Key 看不到余额」
+    // 分支、且不过度续期。本机登录拿的是完整账号态（accountToken+apiKey），oauth 形状才自洽（A1）。
+    type: "oauth",
     label: `${c.PROVIDER_NAME} 本机登录（读取 AiPy 会话）`,
     async authorize() {
       const tok = await readTokenNow()
@@ -135,8 +204,9 @@ export function makeMethods(c, deps = {}) {
       }
       const apiKey = await ensureApiKey(tok.access_token, uid)
       await rollInvite({ accountToken: tok.access_token, uid, accountId }, { roll: false })
-      return {
+      const record = {
         type: "success",
+        key: apiKey,
         access: apiKey,
         refresh: tok.access_token,
         expires: Number(tok.expires_at) || Date.now() + 30 * 86400e3,
@@ -147,6 +217,8 @@ export function makeMethods(c, deps = {}) {
         username: self?.username,
         quota: self?.quota,
       }
+      backupAuth(uid, record)
+      return record
     },
   }
 
@@ -227,27 +299,21 @@ export function makeMethods(c, deps = {}) {
         opened: true,
         method: "auto",
         instructions: `已打开登录窗口（带 AiPy 客户端 UA）：新手机号会自动走注册，老号直接登录。在网页里完成验证后不用再点任何东西，插件会自动导入。`,
-        async callback() {
-          try {
-            await win.waitForLogin({ timeout: 5 * 60_000 })
-            const cookies = await win.getCookies()
-            const session = pickSessionCookie(cookies)
-            // 浏览器里拦不到 aipy-pro:// 导航：在 node 里补签 302
-            const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
-            const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
-            const tok = tokenExpiry(tokenJson)
-            removeJson(pkceFile)
-            return await completeSignIn(
-              c,
-              { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
-              { group, affCode: inviteCode },
-            )
-          } catch (e) {
-            return { type: "failed", error: String(e?.message ?? e).slice(0, 500) }
-          } finally {
-            await win.close().catch(() => {})
-          }
-        },
+        callback: loginCallback(win, async (signal) => {
+          await win.waitForLogin({ timeout: 5 * 60_000, signal })
+          const cookies = await win.getCookies()
+          const session = pickSessionCookie(cookies)
+          // 浏览器里拦不到 aipy-pro:// 导航：在 node 里补签 302
+          const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
+          const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+          const tok = tokenExpiry(tokenJson)
+          removeJson(pkceFile)
+          return await completeSignIn(
+            c,
+            { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
+            { group, affCode: inviteCode },
+          )
+        }),
       }
     },
   }
@@ -313,32 +379,40 @@ export function makeMethods(c, deps = {}) {
         opened: true,
         method: "auto",
         instructions: `已打开登录窗口（带 AiPy 客户端 UA）：微信扫码、密码、手机号都行，新号会自动走注册。在网页里完成验证后不用再点任何东西，插件会自动导入。`,
-        async callback() {
-          try {
-            await win.waitForLogin({ timeout: 5 * 60_000 })
-            const cookies = await win.getCookies()
-            const session = pickSessionCookie(cookies)
-            const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
-            const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
-            const tok = tokenExpiry(tokenJson)
-            removeJson(pkceFile)
-            return await completeSignIn(
-              c,
-              { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
-              { group, affCode: inviteCode },
-            )
-          } catch (e) {
-            return { type: "failed", error: String(e?.message ?? e).slice(0, 500) }
-          } finally {
-            await win.close().catch(() => {})
-          }
-        },
+        callback: loginCallback(win, async (signal) => {
+          await win.waitForLogin({ timeout: 5 * 60_000, signal })
+          const cookies = await win.getCookies()
+          const session = pickSessionCookie(cookies)
+          const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
+          const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+          const tok = tokenExpiry(tokenJson)
+          removeJson(pkceFile)
+          return await completeSignIn(
+            c,
+            { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
+            { group, affCode: inviteCode },
+          )
+        }),
       }
     },
   }
 
-  // 顺序恒定：三条都返回，任何 index 都不会漂移。
-  return [localLogin, phoneLogin, browserLogin]
+  // ④ 从本插件备份恢复（宿主抹库 / 换机后一键找回；apiKey 永久，accountToken 过期则需重登）
+  const restoreLogin = {
+    type: "oauth",
+    label: `${c.PROVIDER_NAME} 从备份恢复账号`,
+    async authorize() {
+      const rec = (deps.readBackup ?? readNewestBackup)()
+      if (!rec) {
+        throw new Error("没有可用的备份：请先用本机登录 / 手机号 / 浏览器登录添加一次账号，插件会自动备份到 ~/.cache/magpie。")
+      }
+      const { backedUpAt, ...rest } = rec
+      return { ...rest, type: "success" }
+    },
+  }
+
+  // 顺序恒定：四条都返回，任何 index 都不会漂移（集合只增不减，绝不按「有没有账号」收缩）。
+  return [localLogin, phoneLogin, browserLogin, restoreLogin]
 }
 
 

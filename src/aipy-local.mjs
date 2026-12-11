@@ -49,7 +49,9 @@ async function openDb(file) {
   } catch {}
   try {
     const { DatabaseSync } = await import("node:sqlite")
-    return new DatabaseSync(file, { readonly: true })
+    // ⚠ node:sqlite 的选项名是 readOnly（大写 O）；写成 bun 风格的 readonly 会被
+    //   静默忽略 → 活体客户端 DB 被读写打开（可能建 -wal/-shm、加锁）。实测 Node v24。
+    return new DatabaseSync(file, { readOnly: true })
   } catch {}
   return null
 }
@@ -128,8 +130,8 @@ export function sameAipyAccount(profile, uid) {
   return String(profile.id) === String(uid)
 }
 
-/** 找 AiPy Pro 在 127.0.0.1 上监听的 API 端口（Windows / macOS） */
-export async function findAipyPort(apiKey) {
+/** 找 AiPy Pro 在 127.0.0.1 上监听的 API 端口（Windows / macOS）。signal：宿主取消即停 */
+export async function findAipyPort(apiKey, signal) {
   if (!aipyLocalSupported()) return null
   try {
     const ports = process.platform === "darwin" ? macLocalPorts() : winLocalPorts()
@@ -139,10 +141,12 @@ export async function findAipyPort(apiKey) {
     // 真正的任务 API 是 qN server：带正确 key 访问 / 会回 "Greetings from AiPy Pro x.y.z!"。
     // 认不出"谁在说话"就宁可不返回 —— 靠猜端口往别人服务上 POST 是更坏的结果。
     for (const port of ports) {
+      if (signal?.aborted) return null
       try {
+        const timeout = AbortSignal.timeout(1500)
         const res = await fetch(`http://127.0.0.1:${port}/`, {
           headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
-          signal: AbortSignal.timeout(1500),
+          signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
         })
         const text = await res.text()
         if (/Greetings from AiPy/i.test(text)) return port
@@ -209,8 +213,9 @@ export function macLocalPorts(run = execFileSync) {
   return [...ports]
 }
 
-/** 调 AiPy 本地 API：POST /api/aipy/createTask，body 是参数数组 */
-export async function createAipyTask({ port, apiKey, title, instruction, model }) {
+/** 调 AiPy 本地 API：POST /api/aipy/createTask，body 是参数数组。signal：宿主取消即停 */
+export async function createAipyTask({ port, apiKey, title, instruction, model, signal }) {
+  const timeout = AbortSignal.timeout(30_000)
   const res = await fetch(`http://127.0.0.1:${port}/api/aipy/createTask`, {
     method: "POST",
     headers: {
@@ -218,7 +223,7 @@ export async function createAipyTask({ port, apiKey, title, instruction, model }
       "content-type": "application/json",
     },
     body: JSON.stringify([{ force: true, title, instruction, model }]),
-    signal: AbortSignal.timeout(30_000),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   })
   const text = await res.text()
   let body
@@ -235,19 +240,22 @@ export async function createAipyTask({ port, apiKey, title, instruction, model }
  * 创建 n 个 AiPy 任务（会话）。返回实际创建数与原因。
  * 任一环节缺失（没装 / 没运行 / 没 key）都返回 created: 0，不抛。
  */
-export async function ensureAipyTasks({ n, model = "qwen3.8-flash", title = "每日任务", instruction = "只回复 OK 两个字，不要做别的事" }) {
+export async function ensureAipyTasks({ n, model = "qwen3.8-flash", title = "每日任务", instruction = "只回复 OK 两个字，不要做别的事", signal }) {
   if (!n || n <= 0) return { created: 0, reason: "不需要创建" }
+  if (signal?.aborted) return { created: 0, reason: "已取消" }
   if (!aipyLocalSupported()) return { created: 0, reason: "当前平台没有 AiPy Pro 客户端（只有 Windows / macOS 有）" }
 
   const apiKey = await readAipyApiKey()
   if (!apiKey) return { created: 0, reason: "没读到 AiPy 本地 API key（AiPy 未首次启动？）" }
 
-  const port = await findAipyPort(apiKey)
-  if (!port) return { created: 0, reason: "没找到 AiPy Pro 的任务 API 端口（客户端没在运行？）" }
+  const port = await findAipyPort(apiKey, signal)
+  if (!port) return { created: 0, reason: signal?.aborted ? "已取消" : "没找到 AiPy Pro 的任务 API 端口（客户端没在运行？）" }
 
   let created = 0
   const ids = []
   for (let i = 0; i < n; i++) {
+    // 取消即停：每个任务都是真实计费任务，取消后不能再建（BUG #180 同类）
+    if (signal?.aborted) return { created, ids, port, reason: "已取消" }
     try {
       const id = await createAipyTask({
         port,
@@ -255,6 +263,7 @@ export async function ensureAipyTasks({ n, model = "qwen3.8-flash", title = "每
         title: `${title} ${i + 1}`,
         instruction,
         model,
+        signal,
       })
       if (id) {
         created++

@@ -114,6 +114,7 @@ import { rateOf } from "./rates.mjs"
  */
 export function modelEntry(id, name, vision, { rate = 0, context = 0, free = false, stones = null, tag = "" } = {}) {
   const suffix = free ? "（免费）" : tag ? `（${tag}）` : ""
+  const inputMods = vision ? ["text", "image"] : ["text"]
   const entry = {
     id,
     name: `${name}${suffix}`,
@@ -121,14 +122,20 @@ export function modelEntry(id, name, vision, { rate = 0, context = 0, free = fal
     status: "active",
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: { context: context || 1_000_000, output: Math.min(384_000, context || 1_000_000) },
+    // 顶层两种拼写都写：config 静态读 tool_call、provider.models 动态读 toolcall。
+    // 只写 capabilities.toolcall 时部分宿主路径会静默关掉工具能力（skill §5 / BUG #148 同款）。
+    toolcall: true,
+    tool_call: true,
+    // config 静态位置用 modalities 数组形态（与 capabilities 布尔形态并存，宿主各取所需）。
+    modalities: { input: inputMods, output: ["text"] },
     capabilities: {
       temperature: true,
       reasoning: true,
       toolcall: true,
       attachment: !!vision,
-      // 布尔值必须显式写：省略 = 厂商未表态，magpie 会拿同名模型在别家的能力投票补（坑 25）
+      // 布尔值必须显式写全五类：省略 = 厂商未表态，magpie 会拿同名模型在别家的能力投票补（坑 25）
       input: { text: true, image: !!vision, audio: false, video: false, pdf: false },
-      output: { text: true },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
     },
   }
   if (Number(rate) > 0) entry.rate = Number(rate)
@@ -141,7 +148,7 @@ export function modelEntry(id, name, vision, { rate = 0, context = 0, free = fal
 export function staticModels() {
   const out = {}
   for (const [id, name, context, vision] of MODELS) {
-    out[id] = modelEntry(id, name, vision, { context, rate: rateOf(id).input })
+    out[id] = modelEntry(id, name, vision, { context, rate: rateOf(id)?.input ?? 0 })
   }
   return out
 }

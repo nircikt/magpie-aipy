@@ -65,7 +65,7 @@ export function entryFor(id, name, vision, { context, pricing } = {}) {
   const p = pricing?.get?.(id) ?? null
   return modelEntry(id, name, vision, {
     context: context || STATIC_CONTEXT.get(id) || 1_000_000,
-    rate: rateOf(id).input,
+    rate: rateOf(id)?.input,
     free: isFree(p),
     tag: !isFree(p) && isGiftFirst(p) ? GIFT_FIRST_TAG : "",
     stones: stonesOf(p),

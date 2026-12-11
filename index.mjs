@@ -3,7 +3,7 @@
 // 一个站点、一个供应商、八个钩子。index 只做装配，实现全在 src/。
 //
 //   src/hooks/config.mjs    ① config(cfg)
-//   src/hooks/methods.mjs   ② auth.methods[]   （三种登录：本机会话 / 手机号弹窗 / 浏览器登录）
+//   src/hooks/methods.mjs   ② auth.methods[]   （四种登录：本机会话 / 手机号弹窗 / 浏览器登录 / 从备份恢复）
 //   src/hooks/refresh.mjs   ③ auth.refresh
 //   src/hooks/loader.mjs    ④ auth.loader
 //   src/hooks/usage.mjs     ⑤ auth.usage       （灵石余额 + 会员等级 + 今日签到状态）
@@ -17,6 +17,7 @@
 //   /api/level_benefits   会员等级门槛（凡人 / 筑基 / 金丹）
 
 import { ctx, REFRESH_LEAD_MS } from "./src/context.mjs"
+import { configureFetch } from "./src/api.mjs"
 import { setInviteOptionReader, INVITE_FIRST_OPTION } from "./src/invite.mjs"
 import { setOptionReader, MARK_RELOGIN_OPTION } from "./src/flags.mjs"
 import { makeConfig } from "./src/hooks/config.mjs"
@@ -29,9 +30,16 @@ import { makeModels } from "./src/hooks/models.mjs"
 import { makeHeaders } from "./src/hooks/headers.mjs"
 
 function buildPlugin(c) {
-  // magpie 会把插件工厂当 `(input) => plugin` 调用；input 里带着宿主能力。
-  // input 可能是 undefined（老 magpie / 测试直接调工厂），一律可选链。
-  return async (input) => {
+  // magpie 把插件工厂当 `(input, options) => plugin` 调用；input 带宿主能力，
+  // options.fetch 是宿主注入的网络层（铁律 3）。老 magpie / 测试可能只给 input，一律可选链。
+  return async (input, options) => {
+    const fetchImpl =
+      typeof options?.fetch === "function" ? options.fetch
+      : typeof input?.fetch === "function" ? input.fetch
+      : globalThis.fetch
+    // 账号接口 / OAuth / 计费全部走注入 fetch（api.mjs / oauth.mjs 经 fetchOf()）。
+    configureFetch(fetchImpl)
+
     // 把「怎么读这个供应商的开关」交给各模块 —— 必须传**读取函数**而不是读一次存下来：
     // magpie 的 option 拨一下立刻生效，每次读才是当前值。
     setInviteOptionReader(c.PROVIDER, (key) => input?.magpie?.option?.(c.PROVIDER, key) === true)
@@ -64,12 +72,12 @@ function buildPlugin(c) {
           },
         ],
 
-        // getter：每次 magpie 问 providers 都现算登录入口（入口集合恒定三条，不随账号漂移）
+        // getter：每次 magpie 问 providers 都现算登录入口（入口集合恒定四条，不随账号漂移）
         get methods() {
           return makeMethods(c)
         },
         refresh: makeRefresh(c),
-        loader: makeLoader(c),
+        loader: makeLoader(c, { fetchImpl }),
         usage: makeUsage(c),
         checkin: makeCheckin(c),
       },

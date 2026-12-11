@@ -92,16 +92,19 @@ export function hasAccounts(provider, opts = {}) {
 }
 
 /**
- * uid 是否已经在本机 magpie 里（查重：避免把同一个号再「添加」一遍）。
+ * uid 是否已经在本机 magpie 的**该供应商**里（查重：避免把同一个号再「添加」一遍）。
+ * uid 是站点内身份，不是全局身份 —— 必须按 provider 过滤，否则别家站点同号 uid
+ * 会误报「这个号已经在 magpie 里了」拒绝导入（audit A3）。
  * 读不到时回 false —— 宁可不拦，也不要把正常导入挡掉。
  * @param {string|number} uid
+ * @param {string} provider
  * @param {{ dir?: string }} [opts]
  * @returns {boolean}
  */
-export function isKnownUid(uid, opts = {}) {
+export function isKnownUid(uid, provider, opts = {}) {
   const u = String(uid ?? "").trim()
   if (!u) return false
   const { ok, store } = readAuthStore(opts.dir ?? magpieConfigDir())
   if (!ok || !store) return false
-  return Object.values(store).some((v) => String(v?.uid ?? "") === u)
+  return accountKeysOf(store, provider).some((k) => String(store[k]?.uid ?? "") === u)
 }

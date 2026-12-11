@@ -94,12 +94,21 @@ export async function loadActivities(opts = {}) {
   }
 }
 
-/** 等级门槛：读不到就按实测默认值（0 / 50 / 300） */
+/** 等级门槛：变化慢，6h 落盘缓存（与 pricing 同款）；读不到按实测默认值（0 / 50 / 300） */
+export const LEVEL_TTL_MS = 6 * 60 * 60 * 1000
+const LEVEL_FILE = () => fileOf("levels", { siteId: "aipy" })
+const DEFAULT_LEVELS = { 0: { threshold: 0 }, 1: { threshold: 50 }, 2: { threshold: 300 } }
+
 export async function loadLevels(opts = {}) {
   const { loader = fetchLevelBenefits } = opts
+  const cached = readJson(LEVEL_FILE(), null)
+  const fresh = cached && Date.now() - Date.parse(cached.at || 0) < LEVEL_TTL_MS
+  if (fresh && Array.isArray(cached.list)) return cached.list
   try {
-    return levelThresholds(await loader())
+    const list = levelThresholds(await loader())
+    writeJson(LEVEL_FILE(), { at: new Date().toISOString(), list })
+    return list
   } catch {
-    return levelThresholds({ 0: { threshold: 0 }, 1: { threshold: 50 }, 2: { threshold: 300 } })
+    return Array.isArray(cached?.list) ? cached.list : levelThresholds(DEFAULT_LEVELS)
   }
 }

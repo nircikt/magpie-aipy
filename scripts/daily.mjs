@@ -75,7 +75,7 @@ async function main() {
         const total = stones(r?.data?.total_reward)
         console.log(
           total > 0
-            ? `签到：+${total} 灵石${Number(r?.data?.milestone_reward) > 0 ? `（里程礑 ${stones(r.data.milestone_reward)}）` : ""}`
+            ? `签到：+${total} 灵石${Number(r?.data?.milestone_reward) > 0 ? `（里程碑 ${stones(r.data.milestone_reward)}）` : ""}`
             : "签到：成功，但奖励被冻结（完成本周期 AI 任务后解锁）",
         )
       } else {

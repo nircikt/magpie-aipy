@@ -1,0 +1,480 @@
+// 回归测试 —— 2026-12-11 全面自检修复项（每条钉一个已确认 bug，防复发）
+//
+// 覆盖：403 额度→402（头号实 bug）、200 业务信封归一、SSE 空闲看门狗、
+// free 只认厂商声明、quota 缺字段不填 0、usage 失败 kept、模型目录 fellBack、
+// uid 查重按 provider 隔离、store 唯一 tmp、refresh 403 不冤杀、loader 注入 fetch + TTFB、
+// 登录入口 type/key/备份恢复。
+
+import { test, after } from "node:test"
+import assert from "node:assert/strict"
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import { classifyRefusal, classifyMessage, readBodyText, bodyTimeoutResponse } from "../src/status.mjs"
+import { normalizeUpstream, wrapSseWatchdog } from "../src/relay.mjs"
+import { pricingIndex } from "../src/pricing.mjs"
+import { makeUsage } from "../src/hooks/usage.mjs"
+import { makeModels } from "../src/hooks/models.mjs"
+import { makeRefresh } from "../src/hooks/refresh.mjs"
+import { makeLoader } from "../src/hooks/loader.mjs"
+import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
+import { isKnownUid } from "../src/accounts.mjs"
+import { writeJson, readJson } from "../src/store.mjs"
+import { nextBeijing8, settleDailyTasks } from "../src/hooks/checkin.mjs"
+import { runRemoteTask } from "../src/aipy-remote.mjs"
+import { ensureAipyTasks } from "../src/aipy-local.mjs"
+import { ApiError, configureFetch, createApiToken } from "../src/api.mjs"
+import { ctx } from "../src/context.mjs"
+
+const tmpDirs = []
+const mkTmp = () => {
+  const d = mkdtempSync(join(tmpdir(), "aipy-reg-"))
+  tmpDirs.push(d)
+  return d
+}
+after(() => {
+  for (const d of tmpDirs) {
+    try {
+      rmSync(d, { recursive: true, force: true })
+    } catch {}
+  }
+})
+
+const jsonRes = (status, obj, headers = {}) =>
+  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...headers } })
+
+// ── 头号实 bug：403「API令牌余额受限」→ 402（failCredit 休息账号 + 换号）──────────
+test("403 令牌余额受限 → 402；其它 403（WAF/风控）原样放行", () => {
+  assert.equal(classifyRefusal(403, "API令牌余额受限，请确认余额是否充足。"), 402)
+  assert.equal(classifyRefusal(403, "余额受限"), 402)
+  assert.equal(classifyRefusal(403, "Forbidden: WAF blocked your request"), 0)
+  assert.equal(classifyRefusal(403, "无权访问该资源"), 0)
+  assert.equal(classifyMessage("API令牌余额受限，请确认余额是否充足。"), 402)
+})
+
+test("normalizeUpstream：403 额度文案改写成 402 并带真因提示头", async () => {
+  const res = jsonRes(403, { error: { message: "API令牌余额受限，请确认余额是否充足。" } })
+  const out = await normalizeUpstream(res)
+  assert.equal(out.status, 402)
+  assert.equal(out.headers.get("x-trustoken-vendor-status"), "403")
+  assert.match(out.headers.get("x-trustoken-hint") || "", /pre-charge/)
+})
+
+// ── 200 业务信封 / 空正文归一（new-api 对 stream 回 200+JSON 错误是常态）──────────
+test("normalizeUpstream：200 空正文 → 502 empty_content", async () => {
+  const out = await normalizeUpstream(new Response("", { status: 200, headers: { "content-type": "application/json" } }))
+  assert.equal(out.status, 502)
+  assert.match(await out.text(), /empty_content/)
+})
+
+test("normalizeUpstream：200 错误信封（额度）→ 402", async () => {
+  const out = await normalizeUpstream(jsonRes(200, { error: { message: "余额不足，请充值", code: "insufficient_quota" } }))
+  assert.equal(out.status, 402)
+})
+
+test("normalizeUpstream：200 空 choices → 502；正常完成体原样 200", async () => {
+  const empty = await normalizeUpstream(jsonRes(200, { choices: [] }))
+  assert.equal(empty.status, 502)
+  const ok = await normalizeUpstream(jsonRes(200, { choices: [{ message: { content: "hi" } }], usage: { total_tokens: 3 } }))
+  assert.equal(ok.status, 200)
+  assert.match(await ok.text(), /hi/)
+})
+
+// ── SSE 空闲看门狗：只有真实 data: 续期，挂死注错 ──────────────────────────────
+test("wrapSseWatchdog：无 data: 帧空闲超时 → 流注错", async () => {
+  // 一个永不投递的 body
+  const body = new ReadableStream({ start() {} })
+  const res = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const wrapped = wrapSseWatchdog(res, 40)
+  const reader = wrapped.body.getReader()
+  await assert.rejects(() => reader.read(), /空闲超时/)
+})
+
+test("wrapSseWatchdog：keepalive 注释不续期，真实 data: 续期", async () => {
+  const enc = new TextEncoder()
+  let push
+  const body = new ReadableStream({
+    start(c) {
+      push = (s) => c.enqueue(enc.encode(s))
+      // 先只发 keepalive（不应续期）
+      push(": keepalive\n\n")
+    },
+  })
+  const res = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const wrapped = wrapSseWatchdog(res, 60)
+  const reader = wrapped.body.getReader()
+  // 读掉 keepalive
+  await reader.read()
+  // 在超时前投递真实 data: 帧 → 续期，不应注错
+  setTimeout(() => push("data: {\"x\":1}\n\n"), 30)
+  const second = await reader.read()
+  assert.equal(second.done, false)
+  assert.match(new TextDecoder().decode(second.value), /data:/)
+  await reader.cancel()
+})
+
+// ── free 只认厂商两项都明确报 0（缺字段 ≠ 免费）────────────────────────────────
+test("pricingIndex：缺字段/null 不标免费；两项明确 0 才免费", () => {
+  const idx = pricingIndex([
+    { model_name: "a", model_ratio: 0, model_price: 0 },
+    { model_name: "b", model_ratio: 0 }, // 缺 price
+    { model_name: "c", model_price: 0 }, // 缺 ratio
+    { model_name: "d", model_ratio: null, model_price: null },
+    { model_name: "e", model_ratio: 37.5, model_price: 0 },
+  ])
+  assert.equal(idx.get("a").free, true)
+  assert.equal(idx.get("b").free, false)
+  assert.equal(idx.get("c").free, false)
+  assert.equal(idx.get("d").free, false)
+  assert.equal(idx.get("e").free, false)
+})
+
+// ── usage：quota 缺字段不填 0；失败一律 kept（不停号）──────────────────────────
+test("usage：账号接口未报 quota → 降级网关计费，绝不构造 balance:0", async () => {
+  const u = makeUsage(ctx, {
+    fetchSelf: async () => ({ used_quota: 100 }), // 无 quota
+    fetchBilling: async () => ({ stones: 88.5, used: 10 }),
+    fetchCheckin: async () => null,
+    loadLevels: async () => [],
+  })
+  const r = await u(async () => ({ type: "oauth", accountToken: "tokA", uid: "1", apiKey: "kA" }))
+  assert.equal(r.windows[0].balance, 88.5)
+  assert.notEqual(r.windows[0].balance, 0)
+})
+
+test("usage：quota 缺字段且无 apiKey → 报未知，不构造 balance:0 窗口", async () => {
+  const u = makeUsage(ctx, {
+    fetchSelf: async () => ({}),
+    fetchCheckin: async () => null,
+    loadLevels: async () => [],
+  })
+  const r = await u(async () => ({ type: "oauth", accountToken: "tokB", uid: "1" }))
+  assert.deepEqual(r.windows, [])
+  assert.ok(r.error)
+  assert.equal(r.signIn, "kept")
+})
+
+test("usage：读取失败返回 signIn:kept（压过宿主对 error 文案的启发式）", async () => {
+  const u = makeUsage(ctx, {
+    fetchSelf: async () => {
+      throw new Error("网络抖动，请重新登录试试")
+    },
+    fetchCheckin: async () => null,
+    loadLevels: async () => [],
+  })
+  const r = await u(async () => ({ type: "oauth", accountToken: "tokC", uid: "1" }))
+  assert.equal(r.signIn, "kept")
+  assert.deepEqual(r.windows, [])
+})
+
+// ── 模型目录：降级打 fellBack 标记；成功不打 ───────────────────────────────────
+test("makeModels：上游失败 → 静态目录带 magpie.fellBack；成功不带", async () => {
+  const FB = Symbol.for("magpie.fellBack")
+  const fail = makeModels(ctx, { readModels: async () => { throw new Error("down") }, loadPricing: async () => new Map() })
+  const fb = await fail(null, { auth: { key: "kFB" } })
+  assert.equal(fb[FB], true)
+  assert.ok(Object.keys(fb).length >= 20)
+
+  const ok = makeModels(ctx, {
+    readModels: async () => [{ id: "aipy-fast", name: "AiPy Fast" }],
+    loadPricing: async () => new Map(),
+  })
+  const live = await ok(null, { auth: { key: "kOK" } })
+  assert.notEqual(live[FB], true)
+  assert.ok(live["aipy-fast"])
+})
+
+// ── uid 查重按 provider 隔离（别家同号 uid 不误报）─────────────────────────────
+test("isKnownUid：只认本 provider 的账号，别家同号 uid 不算", () => {
+  const dir = mkTmp()
+  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ other: { uid: "42" } }))
+  assert.equal(isKnownUid("42", "aipy", { dir }), false)
+  assert.equal(isKnownUid("42", "other", { dir }), true)
+  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ aipy: { uid: "42" }, "aipy#slot2": { uid: "7" } }))
+  assert.equal(isKnownUid("42", "aipy", { dir }), true)
+  assert.equal(isKnownUid("7", "aipy", { dir }), true)
+  assert.equal(isKnownUid("99", "aipy", { dir }), false)
+})
+
+// ── store：唯一 tmp，并发写不撕裂 ──────────────────────────────────────────────
+test("writeJson：并发写同一文件都成功，无 .tmp 残留，内容完整", async () => {
+  const dir = mkTmp()
+  const file = join(dir, "x.json")
+  await Promise.all(Array.from({ length: 8 }, (_, i) => writeJson(file, { i, pad: "x".repeat(1000) })))
+  const v = readJson(file)
+  assert.ok(v && typeof v.i === "number")
+  assert.equal(readdirSync(dir).filter((f) => f.endsWith(".tmp")).length, 0)
+})
+
+// ── refresh：403 不冤杀（kept），401 才 expired ────────────────────────────────
+test("makeRefresh：403 返回 undefined 保留登录态；401 抛 signIn:expired", async () => {
+  const auth = { key: "k", expires: Date.now() - 1000 }
+  const r403 = makeRefresh(ctx, { probe: async () => { throw new ApiError("WAF", { status: 403 }) } })
+  assert.equal(await r403(auth), undefined)
+  const r401 = makeRefresh(ctx, { probe: async () => { throw new ApiError("dead", { status: 401 }) } })
+  await assert.rejects(() => r401(auth), (e) => e.signIn === "expired")
+  const rOk = makeRefresh(ctx, { probe: async () => [] })
+  const out = await rOk(auth)
+  assert.ok(out.expires > Date.now())
+})
+
+// ── loader：走注入 fetch（铁律 3）+ TTFB 超时 504 kept + 403 归一 ───────────────
+test("makeLoader：用注入的 fetchImpl，不裸用 globalThis.fetch", async () => {
+  let called = 0
+  const loader = makeLoader(ctx, {
+    fetchImpl: async () => {
+      called++
+      return jsonRes(200, { choices: [{ message: { content: "ok" } }] })
+    },
+  })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://api.trustoken.cn/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(called, 1)
+  assert.equal(res.status, 200)
+})
+
+test("makeLoader：首字节超时 → 504 + x-magpie-sign-in:kept", async () => {
+  // mock 必须像真 fetch 一样在 abort 时 reject（never-resolving 纯 Promise 不会醒）
+  const loader = makeLoader(ctx, {
+    fetchImpl: (_input, init) =>
+      new Promise((_res, rej) => {
+        init?.signal?.addEventListener?.("abort", () => rej(new Error("aborted")), { once: true })
+      }),
+    ttfbMs: 30,
+  })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 504)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("makeLoader：上游 403 额度文案经 loader.fetch 归一成 402", async () => {
+  const loader = makeLoader(ctx, { fetchImpl: async () => jsonRes(403, { error: { message: "API令牌余额受限，请确认余额是否充足。" } }) })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 402)
+})
+
+// ── 登录入口：本机登录 oauth 型 + 备份恢复入口 + 备份读写 ───────────────────────
+test("makeMethods：本机登录是 oauth 型（usage 才显示余额），第四条是备份恢复", () => {
+  const ms = makeMethods(ctx)
+  assert.equal(ms[0].type, "oauth")
+  assert.equal(ms.length, 4)
+  assert.match(ms[3].label, /从备份恢复/)
+})
+
+test("readNewestBackup：取 backedUpAt 最新的一份；无备份返回 null", () => {
+  const dir = mkTmp()
+  assert.equal(readNewestBackup(dir), null)
+  writeFileSync(join(dir, "aipy-auth-1.json"), JSON.stringify({ apiKey: "old", backedUpAt: 100 }))
+  writeFileSync(join(dir, "aipy-auth-2.json"), JSON.stringify({ apiKey: "new", backedUpAt: 200 }))
+  assert.equal(readNewestBackup(dir).apiKey, "new")
+})
+
+// ── 签到窗口 until：下一个北京 08:00 ───────────────────────────────────────────
+test("nextBeijing8：返回未来的北京 08:00（UTC 00:00）", () => {
+  const now = Date.UTC(2026, 11, 11, 5, 0, 0) // 北京 13:00，已过今日 08:00
+  const next = nextBeijing8(now)
+  assert.ok(next > now)
+  assert.equal(new Date(next).getUTCHours(), 0)
+  assert.equal(next - now, 19 * 3600_000) // 到次日 UTC 00:00 还有 19h
+})
+
+// ── 第二轮：每日任务补任务的取消语义 + 远程任务走注入 fetch ─────────────────────
+test("settleDailyTasks：已取消的信号 → 立刻 aborted 返回，不领奖不空等", async () => {
+  const ctl = new AbortController()
+  ctl.abort()
+  let claims = 0
+  const r = await settleDailyTasks({
+    status: async () => [{ task_type: "daily_ai_1", status: "claimable", progress: 1, target: 1, title: "T" }],
+    claim: async () => {
+      claims++
+      return { success: true, data: { reward: 5000 } }
+    },
+    signal: ctl.signal,
+    intervalMs: 60_000,
+  })
+  assert.equal(r.aborted, true)
+  assert.equal(r.done, false)
+  assert.equal(claims, 0) // 取消后不再领奖
+})
+
+test("settleDailyTasks：轮询间隔中被取消 → 提前唤醒（不等满 interval）", async () => {
+  const ctl = new AbortController()
+  const started = Date.now()
+  setTimeout(() => ctl.abort(), 20)
+  const r = await settleDailyTasks({
+    status: async () => [{ task_type: "daily_ai_1", status: "in_progress", progress: 0, target: 5, title: "T" }],
+    claim: async () => ({ success: false }),
+    signal: ctl.signal,
+    intervalMs: 60_000, // 没有取消唤醒就会挂 60s
+    maxWaitMs: 120_000,
+  })
+  assert.equal(r.aborted, true)
+  assert.ok(Date.now() - started < 2000, `应提前唤醒，实际耗时 ${Date.now() - started}ms`)
+})
+
+test("runRemoteTask：外部取消信号合并进请求 signal（AbortSignal.any 传播）", async () => {
+  const ctl = new AbortController()
+  let captured
+  const r = await runRemoteTask({
+    apiKey: "k",
+    model: "qwen3.8-flash",
+    signal: ctl.signal,
+    fetchImpl: async (_url, init) => {
+      captured = init.signal
+      return { ok: true, status: 200, text: async () => "" }
+    },
+  })
+  assert.equal(r.ok, true)
+  assert.ok(captured, "请求应带 signal")
+  assert.equal(captured.aborted, false)
+  ctl.abort()
+  assert.equal(captured.aborted, true) // 外部取消传播到合并 signal
+})
+
+// ── 第三轮：resend 也必须归一（P1：重问路径曾绕过 403→402 / 200 信封 / TTFB）──────
+test("resend：首发渠道 400 → 重问 403 额度 → 最终 402（不再丢回原始 400）", async () => {
+  let n = 0
+  const loader = makeLoader(ctx, {
+    fetchImpl: async () => {
+      n++
+      return n === 1
+        ? jsonRes(400, { error: { message: "bad response status code 400 (request id: x)" } })
+        : jsonRes(403, { error: { message: "API令牌余额受限，请确认余额是否充足。" } })
+    },
+  })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(n, 2, "应重问一次")
+  assert.equal(res.status, 402)
+})
+
+test("resend：重问回 200 错误信封 → 归一成 402，不当成功正文吞", async () => {
+  let n = 0
+  const loader = makeLoader(ctx, {
+    fetchImpl: async () => {
+      n++
+      return n === 1
+        ? jsonRes(400, { error: { message: "bad response status code 400" } })
+        : jsonRes(200, { error: { message: "余额不足，请充值", code: "insufficient_quota" } })
+    },
+  })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 402)
+})
+
+test("resend：重问挂死 → 同款 TTFB 504（不再永久占并发槽）", async () => {
+  let n = 0
+  const loader = makeLoader(ctx, {
+    ttfbMs: 30,
+    fetchImpl: (_input, init) => {
+      n++
+      if (n === 1) return Promise.resolve(jsonRes(400, { error: { message: "bad response status code 400" } }))
+      return new Promise((_res, rej) => {
+        init?.signal?.addEventListener?.("abort", () => rej(new Error("aborted")), { once: true })
+      })
+    },
+  })
+  const cfg = await loader(async () => ({ key: "k" }))
+  const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 504)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+// ── 第三轮：响应体读取守卫（P2：头已到但 body 挂死）──────────────────────────────
+test("readBodyText：body 挂死 → 超时抛 body_read_timeout；bodyTimeoutResponse 504+kept", async () => {
+  const body = new ReadableStream({ start() {} }) // 永不投递
+  const res = new Response(body, { status: 200, headers: { "content-type": "application/json" } })
+  await assert.rejects(() => readBodyText(res, { ms: 30 }), /body_read_timeout/)
+  const t = bodyTimeoutResponse()
+  assert.equal(t.status, 504)
+  assert.equal(t.headers.get("x-magpie-sign-in"), "kept")
+})
+
+// ── 第三轮：成功信封 code:"200"/"0" 不误判 502（skill F3）────────────────────────
+test("normalizeUpstream：成功信封 code:\"200\"/success:true 原样 200，不当错误", async () => {
+  const a = await normalizeUpstream(jsonRes(200, { code: "200", message: "success", data: { x: 1 } }))
+  assert.equal(a.status, 200)
+  const b = await normalizeUpstream(jsonRes(200, { success: true, code: 200, data: {} }))
+  assert.equal(b.status, 200)
+  const c = await normalizeUpstream(jsonRes(200, { code: 500, message: "上游错误" }))
+  assert.equal(c.status, 502) // 真错误码仍归一
+})
+
+// ── 第三轮：本机建任务链路接取消（P1：取消后不能再建真实计费任务）────────────────
+test("ensureAipyTasks：信号已取消 → created 0 / 已取消，不发任何请求", async () => {
+  const ctl = new AbortController()
+  ctl.abort()
+  const r = await ensureAipyTasks({ n: 5, signal: ctl.signal })
+  assert.equal(r.created, 0)
+  assert.match(r.reason, /取消/)
+})
+
+// ── 第三轮：登录 auto callback 取消即停（不再空挂 5 分钟）─────────────────────
+test("loginCallback：取消信号传给 run，waitForLogin 提前退出 → 立刻返回「登录已取消」并关窗", async () => {
+  let closed = 0
+  let runGotSignal = null
+  const win = { close: async () => { closed++ } }
+  const cb = loginCallback(win, async (signal) => {
+    runGotSignal = signal
+    // 模拟 waitForLogin：只在 signal 取消时退出（否则永久挂着 = 旧 bug 的空轮询）
+    await new Promise((_res, rej) => {
+      if (signal?.aborted) return rej(new Error("登录已取消"))
+      signal?.addEventListener?.("abort", () => rej(new Error("登录已取消")), { once: true })
+    })
+    return { type: "success" }
+  })
+  const ctl = new AbortController()
+  const started = Date.now()
+  const p = cb({ signal: ctl.signal })
+  setTimeout(() => ctl.abort(), 20)
+  const out = await p
+  assert.equal(out.type, "failed")
+  assert.match(out.error, /取消/)
+  assert.ok(runGotSignal, "run 应收到 signal")
+  assert.ok(closed >= 1, "窗口应被关闭")
+  assert.ok(Date.now() - started < 2000, `应提前退出，实际 ${Date.now() - started}ms`)
+})
+
+test("loginCallback：信号已取消 → 不调用 run，直接关窗返回取消", async () => {
+  let closed = 0
+  let ran = 0
+  const win = { close: async () => { closed++ } }
+  const cb = loginCallback(win, async () => { ran++; return { type: "success" } })
+  const ctl = new AbortController()
+  ctl.abort()
+  const out = await cb({ signal: ctl.signal })
+  assert.equal(out.type, "failed")
+  assert.match(out.error, /取消/)
+  assert.equal(ran, 0)
+  assert.ok(closed >= 1)
+})
+
+test("createApiToken：取消信号透传到建令牌 POST（登录取消不再跑完建令牌）", async () => {
+  let captured = null
+  configureFetch(async (_url, init) => {
+    captured = init?.signal
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: { key: "sk-x" } }) }
+  })
+  const ctl = new AbortController()
+  await createApiToken("tok", "uid", "magpie-x", { signal: ctl.signal })
+  assert.ok(captured, "建令牌请求应带 signal")
+  assert.equal(captured.aborted, false)
+  ctl.abort()
+  assert.equal(captured.aborted, true)
+})
+
+// ⚠ 放在最后：configureFetch 设的是 api.mjs 模块级单例，避免影响同进程其它用例
+test("runRemoteTask：默认 fetchImpl 走宿主注入的 fetch（铁律 3，不再裸用全局 fetch）", async () => {
+  let called = 0
+  configureFetch(async () => {
+    called++
+    return { ok: true, status: 200, text: async () => "" }
+  })
+  const r = await runRemoteTask({ apiKey: "k", model: "qwen3.8-flash" }) // 不传 fetchImpl
+  assert.equal(called, 1)
+  assert.equal(r.ok, true)
+})

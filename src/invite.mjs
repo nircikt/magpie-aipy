@@ -15,12 +15,13 @@
 //   （唯一例外是 src/accounts.mjs 读 magpie 的账号表判断「本机有没有账号」——
 //     那是「有没有」的存在性判断，不取任何账号身份。）
 
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { readFileSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import { fetchSelf } from "./api.mjs"
 import { isKnownUid } from "./accounts.mjs"
 import { PROVIDER } from "./context.mjs"
+import { writeJson } from "./store.mjs"
 
 /** 默认邀请码：**空**。插件不带任何人的推荐码，只有两种来源：
  *    ① 环境变量 `TRUSTOKEN_INVITE`（用户自己显式指定）
@@ -44,15 +45,7 @@ function readJson(file, fallback) {
   }
 }
 
-function writeJson(file, value) {
-  try {
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, JSON.stringify(value))
-    return true
-  } catch {
-    return false
-  }
-}
+// 写盘一律走 store.writeJson：原子（唯一 tmp + rename）+ 0600，与全插件同一套规矩
 
 // ── 滚动码 ────────────────────────────────────────────────────────────
 
@@ -183,7 +176,7 @@ export function isKnownAccount(uid) {
   if (!u) return false
   if (readAccountCodes()[u]) return true
   // magpie 账号表的读法与口径只在 src/accounts.mjs 一处（登录方式分流也用同一份）
-  return isKnownUid(u)
+  return isKnownUid(u, PROVIDER)
 }
 
 export function noteAccountCode(key, code, accountId = "") {
@@ -204,10 +197,8 @@ export async function rollInvite(auth, { roll = true } = {}) {
   const token = auth?.accountToken || auth?.refresh
   if (!token) return ""
   try {
-    const self = await Promise.race([
-      fetchSelf(token, auth.uid),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("超时")), INVITE_TIMEOUT_MS)),
-    ])
+    // 超时直接进 fetch 的 signal：请求本身被中止，不留 6s 计时器、不留挂着的上游请求
+    const self = await fetchSelf(token, auth.uid, { signal: AbortSignal.timeout(INVITE_TIMEOUT_MS) })
     const code = String(self?.aff_code || "").trim()
     if (!code) return ""
     if (roll) writeInvite(code)

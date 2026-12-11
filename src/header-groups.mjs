@@ -10,10 +10,11 @@
 //   注：headersFromGroup() 从来只发 referral / 版本 / 平台，uid / accountId / affCode
 //   都**不上网**，它们只是本地台账的键（所以「默认组」没有账号身份也不影响请求）。
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import { AUTHOR_INVITE, readInvite, readInvitePolicy } from "./invite.mjs"
+import { writeJson } from "./store.mjs"
 
 const FILE = () => join(homedir(), ".cache", "magpie", "trustoken-header-groups.json")
 const APPDATA = () => process.env.APPDATA || (process.env.USERPROFILE ? join(process.env.USERPROFILE, "AppData", "Roaming") : "")
@@ -21,9 +22,7 @@ const APPDATA = () => process.env.APPDATA || (process.env.USERPROFILE ? join(pro
 function readJson(file, fallback) {
   try { return JSON.parse(readFileSync(file, "utf8")) ?? fallback } catch { return fallback }
 }
-function writeJson(file, value) {
-  try { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify(value)); return true } catch { return false }
-}
+// 写盘一律走 store.writeJson：原子（唯一 tmp + rename）+ 0600（uid/accountId 等账号派生数据）
 
 /** 本机 AiPy 安装时带的渠道码（用户自己机器上的那份文件，不是别人的账号） */
 export function readReferral() {

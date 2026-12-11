@@ -25,7 +25,8 @@
 // 现在的判据：**以网关令牌的真实可用性为准**，而不是本地时间戳。
 //
 //   · `GET /v1/models` 200        → 续 30 天，返回 `{ expires }`
-//   · 401 / 403                   → 令牌真失效，抛 `signIn: "expired"`
+//   · 401                         → 令牌真失效，抛 `signIn: "expired"`
+//   · 403                         → 多为 IP 风控 / WAF（令牌永久），返回 undefined 保留登录态
 //   · 网络 / 超时 / 5xx           → 抛普通错误：不标失效，下一轮再来
 //
 // ⚠ 返回是「合并」语义（宿主 `{ ...was, ...fields }`）：只给 expires，
@@ -53,8 +54,8 @@ export function makeRefresh(c, deps = {}) {
     const now = Date.now()
     if (now < expires - LEAD_MS) return undefined
 
-    // access 在登录时就是 apiKey（methods.mjs 的 `access: apiKey`），老账号只有其中一个
-    const apiKey = auth.apiKey || auth.access
+    // 凭据读序全链一致：key || apiKey || access（B3：key 优先，兼容老记录）
+    const apiKey = auth.key || auth.apiKey || auth.access
     if (!apiKey) {
       throw Object.assign(new Error("Trustoken 账号没有可用的网关令牌，请重新登录"), {
         signIn: "expired",
@@ -63,11 +64,14 @@ export function makeRefresh(c, deps = {}) {
     try {
       await probe(apiKey)
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+      // 只有真 401 才判令牌死。403 多为 IP 风控 / WAF（网关令牌本身永久），
+      // 一律 kept 保留登录态交宿主下次重试，绝不一律 expired 冤杀（skill A5/A6）。
+      if (e instanceof ApiError && e.status === 401) {
         throw Object.assign(new Error("Trustoken 网关拒绝了账号的 API 令牌，请重新登录"), {
           signIn: "expired",
         })
       }
+      if (e instanceof ApiError && e.status === 403) return undefined
       throw e
     }
     return { expires: now + RENEW_MS }
