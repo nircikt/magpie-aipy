@@ -10,7 +10,7 @@
 //
 // ⚠ 绝不把 SSE 干流读干再重包（假流式）：看门狗只旁路监测字节，原样 enqueue。
 
-import { classifyMessage, rewriteRefusal, readBodyText, bodyTimeoutResponse } from "./status.mjs"
+import { classifyMessage, rewriteRefusal, readBodyText, bodyTimeoutResponse, TOO_LONG } from "./status.mjs"
 import { hasNum } from "./num.mjs"
 
 const envNum = (k, d) => {
@@ -39,7 +39,11 @@ export function wrapSseWatchdog(res, idleMs = IDLE_MS) {
   if (!(idleMs > 0) || !res.body) return res
   const reader = res.body.getReader()
   const dec = new TextDecoder()
-  let carry = ""
+  // 跨块行首状态机：lineStart=当前是否行首，head=行首已累积字符（≤5）。只有「行首恰为
+  // data:」才续期。不用 carry+^ 锚点测拼接 buf——carry 起点可能是行中，注释行含子串
+  // data: 且块边界对齐时 ^ 会伪续期，挂死检测被连续注释无限推迟（第十三轮 P2）。
+  let lineStart = true
+  let head = ""
   let timer = null
   let settled = false
   const clear = () => {
@@ -79,10 +83,16 @@ export function wrapSseWatchdog(res, idleMs = IDLE_MS) {
               controller.enqueue(value)
             } catch {}
             // 只有真实 data: 帧才续期；keepalive 注释（`: ...`）不续期。
-            // 跨 chunk：carry 保留上一块尾部，行首判定兼容 \n / \r（CRLF/裸 CR）。
-            const buf = carry + dec.decode(value, { stream: true })
-            if (/(?:^|\n|\r)data:/.test(buf)) arm()
-            carry = buf.slice(-6)
+            // 行首状态机兼容 \n / \r（CRLF/裸 CR）与跨 chunk 拆行，注释行内嵌 data: 不误续期。
+            const chunk = dec.decode(value, { stream: true })
+            for (let i = 0; i < chunk.length; i++) {
+              const ch = chunk[i]
+              if (ch === "\n" || ch === "\r") { lineStart = true; head = ""; continue }
+              if (!lineStart) continue
+              head += ch
+              if (head === "data:") { arm(); lineStart = false; head = "" }
+              else if (!"data:".startsWith(head)) { lineStart = false; head = "" }
+            }
             pump()
           },
           (e) => {
@@ -146,7 +156,10 @@ async function normalize200Json(res) {
   // 嵌套 error.code 也可能是字符串成功码 "0"/"200"（{error:{code:"0",message:"success"}}）；
   // 仅当 code 是成功码且 message 不是已知错误文案时豁免，避免掩盖真错误（如 code:0 但「余额不足」）。
   const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
-  const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
+  // 成功码豁免须排除「上下文过长」：TOO_LONG 文案 classifyMessage 也得 0，若不排除，
+  // {error:{code:"0",message:"maximum context length…"}} 会被当成功信封 200 透传，
+  // 宿主把错误当 completion 解析（第十三轮 P1 连带）。
+  const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0 && !TOO_LONG.test(String(errObj?.message ?? ""))
   // 字符串 error 信封（OpenAI legacy / 部分代理：{"error":"余额不足，请充值"}）也是错误，
   // 漏判会 200 透传被宿主当 completion 解析（第六轮 P2）。
   const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
@@ -159,8 +172,16 @@ async function normalize200Json(res) {
   if (isErr) {
     const errMsg = errIsStr ? errObj : errObj?.message
     const msg = String(errMsg ?? parsed?.message ?? parsed?.msg ?? text).slice(0, 600)
+    const code = String(errObj?.code ?? parsed?.code ?? "upstream_error")
+    // 上下文过长：classifyMessage 按设计返回 0（留给宿主压缩），但 200 路径不能 `||502`——
+    // 502=failOther 会 backoff+逐个换号重打同一条必败请求，把「该压缩」信号弄丢（文件头
+    // 四条不能碰第 3 条）。400/422 路径守住了，200 路径漏了（第十三轮 P1）。回 400+原信封，
+    // 宿主按「这条请求太长」处理，与 400 路径同语义。
+    if (TOO_LONG.test(msg)) {
+      return errorJson(400, code, msg, { "x-trustoken-vendor-status": "200" })
+    }
     const mapped = classifyMessage(msg) || 502
-    return errorJson(mapped, String(errObj?.code ?? parsed?.code ?? "upstream_error"), msg, {
+    return errorJson(mapped, code, msg, {
       "x-trustoken-vendor-status": "200",
     })
   }

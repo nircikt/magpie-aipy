@@ -281,7 +281,19 @@ export function makeCheckin(c) {
       let tasks = await dailyTaskStatus(token, uid, { signal })
       for (const t of tasks) {
         if (t.status !== "claimable") continue
-        const r = await claimDailyTask(token, uid, t.task_type, { signal })
+        let r
+        try {
+          r = await claimDailyTask(token, uid, t.task_type, { signal })
+        } catch (e) {
+          // claim 抛错（瞬时 502/网络抖动）不能炸掉 ② 循环：否则剩余 claimable 全跳过、
+          // ③补任务与 settle（含其内建逐项容错重试）整块跳过，outcome=claimed 是终态宿主
+          // 当天不再重试 → 剩余奖励零点重置丢失（第十三轮 P1，第五轮只给 settle 内部做了
+          // 容错，②同族漏网）。用户取消上抛；其余记原因 continue，settle 会再领剩余 claimable。
+          if (signal?.aborted) throw e
+          checkinFailed = true
+          parts.push(`${t.title} 领取异常：${String(e?.message ?? e).slice(0, 120)}`)
+          continue
+        }
         if (r?.success) {
           const s = stones(r?.data?.reward)
           credit += s

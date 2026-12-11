@@ -11,7 +11,7 @@
 import { randomBytes } from "node:crypto"
 import { buildMessages } from "./aipy-task-template.mjs"
 import { fetchOf } from "./api.mjs"
-import { classifyMessage } from "./status.mjs"
+import { classifyMessage, TOO_LONG } from "./status.mjs"
 import { hasNum } from "./num.mjs"
 
 export const REMOTE_TASK_BASE = "https://api.trustoken.cn/v1"
@@ -103,6 +103,32 @@ export async function runRemoteTask({
       if (isErr || emptyChoices) ok = false
     } catch {
       /* 非 JSON（真流式）按正常处理 */
+    }
+  }
+  // SSE 帧内 error 信封（纯 error 或中途 error）也要判失败：只解非 SSE 会把
+  // data:{"error":…} 当成功 → attempted 虚增 → 本机回退永不触发 → settle 空等 120s →
+  // 进度 0 → stalled 当天不再补任务、奖励跨天丢失（第十三轮 P1，第四/七轮只修了非 SSE）。
+  if (ok && ct.includes("text/event-stream")) {
+    for (const line of text.split(/\r\n|\n|\r/)) {
+      const m = /^data:\s?(.*)$/.exec(line)
+      if (!m) continue
+      const payload = m[1].trim()
+      if (!payload || payload === "[DONE]") continue
+      let j
+      try {
+        j = JSON.parse(payload)
+      } catch {
+        continue
+      }
+      const errObj = j?.error
+      const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
+      const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
+      const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0 && !TOO_LONG.test(String(errObj?.message ?? ""))
+      const isErr = errIsStr || (errObj && typeof errObj === "object" && !errIsSuccess) || j?.success === false
+      if (isErr) {
+        ok = false
+        break
+      }
     }
   }
   return { ok, status: res.status, tid, tail: text.slice(-200) }

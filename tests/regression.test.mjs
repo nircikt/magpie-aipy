@@ -1228,3 +1228,77 @@ test("loadPricing：并发非强制拉取单飞，只打一次上游（第十二
     process.env.USERPROFILE = old
   }
 })
+
+// ── 第十三轮（1.1.12）─────────────────────────────────────────────────────
+
+test("normalizeUpstream：200 上下文过长信封 → 400（不当 502 换号、不当成功透传）（第十三轮 P1）", async () => {
+  const en = await normalizeUpstream(jsonRes(200, { error: { message: "maximum context length exceeded", code: "context_length_exceeded" } }))
+  assert.equal(en.status, 400, "EN 上下文过长须 400 留给宿主压缩，不能 502 换号")
+  const cn = await normalizeUpstream(jsonRes(200, { error: { message: "上下文长度超限", code: "context_length_exceeded" } }))
+  assert.equal(cn.status, 400, "CN 上下文过长须 400")
+  const zero = await normalizeUpstream(jsonRes(200, { error: { code: "0", message: "maximum context length exceeded" } }))
+  assert.equal(zero.status, 400, "code:0 + TOO_LONG 文案不能当成功信封 200 透传")
+  const money = await normalizeUpstream(jsonRes(200, { error: { message: "余额不足，请充值" } }))
+  assert.equal(money.status, 402, "对照：余额不足仍 402")
+})
+
+test("runRemoteTask：SSE 帧内 error 信封判失败（纯 error / 中途 error），正常 SSE 仍成功（第十三轮 P1）", async () => {
+  const sse = (body) => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const pure = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => sse('data: {"error":{"code":500,"message":"上游错误"}}\n\n') })
+  assert.equal(pure.ok, false, "SSE 纯 error 帧须判失败")
+  const mid = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => sse('data: {"choices":[{"delta":{"content":"h"}}]}\n\ndata: {"error":"余额不足，请充值"}\n\n') })
+  assert.equal(mid.ok, false, "SSE 中途 error 帧须判失败")
+  const okSse = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => sse('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n') })
+  assert.equal(okSse.ok, true, "正常 SSE 仍成功")
+})
+
+test("wrapSseWatchdog：注释行内嵌 data: 跨块不伪续期（第十三轮 P2）", async () => {
+  const enc = new TextEncoder()
+  let ctrl
+  const body = new ReadableStream({ start(c) { ctrl = c } })
+  const res = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const wrapped = wrapSseWatchdog(res, 80)
+  const reader = wrapped.body.getReader()
+  const t0 = Date.now()
+  ctrl.enqueue(enc.encode(": keepalive data: ")) // 注释行尾恰为 data:（旧 carry+^ 会伪续期）
+  setTimeout(() => ctrl.enqueue(enc.encode("more\n\n")), 50) // 纯注释续段
+  let errored = null
+  try {
+    for (;;) {
+      const { done } = await reader.read()
+      if (done) break
+    }
+  } catch (e) {
+    errored = e
+  }
+  const elapsed = Date.now() - t0
+  assert.ok(errored && /空闲超时/.test(errored.message), "无真实 data: 帧须空闲超时")
+  assert.ok(elapsed < 120, `注释不得伪续期，应 ~80ms 超时，实际 ${elapsed}ms`)
+})
+
+test("makeCheckin：②领奖中途抛错不阻断剩余 claimable（第十三轮 P1）", async () => {
+  const j = (obj) => ({ ok: true, status: 200, text: async () => JSON.stringify(obj) })
+  const claimCalls = []
+  configureFetch(async (url, init) => {
+    const u = String(url)
+    if (u.includes("/api/user/checkin/status")) return j({ success: true, data: { checked_in_today: true, cycle_day: 5, user_level: 0 } })
+    if (u.includes("/api/user/daily_tasks/status")) return j({ success: true, data: { tasks: [
+      { task_type: "daily_ai_1", title: "任务1", status: "claimable", progress: 1, target: 1 },
+      { task_type: "daily_ai_5", title: "任务5", status: "claimable", progress: 5, target: 5 },
+      { task_type: "daily_ai_9", title: "任务9", status: "claimable", progress: 9, target: 9 },
+    ] } })
+    if (u.includes("/api/user/daily_tasks/claim")) {
+      const tt = JSON.parse(init.body).task_type
+      claimCalls.push(tt)
+      if (tt === "daily_ai_5") throw new Error("502 瞬时故障")
+      return j({ success: true, data: { reward: 500000 } }) // 100 灵石
+    }
+    return j({ success: true, data: {} })
+  })
+  const hook = makeCheckin({ PROVIDER: "aipy" })
+  const r = await hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
+  assert.ok(claimCalls.includes("daily_ai_9"), "ai_5 抛错后 ai_9 仍须尝试（旧代码整块穿出）")
+  assert.equal(r.credit, 200, "ai_1+ai_9 各 100 灵石都到账")
+  assert.equal(r.outcome, "claimed")
+  assert.match(r.message, /领取异常/, "ai_5 抛错须记原因")
+})

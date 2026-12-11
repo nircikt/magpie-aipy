@@ -103,7 +103,7 @@ const MODEL_UNSERVED =
 const RATE_LIMIT = /每分钟|每秒|一分钟内|频率限制|请求(?:数|频率)限制|rate.?limit|too many requests|per\s+(?:second|sec|minute|min)\b|\b[rt]p[ms]\b|throttl/i
 
 /** 上下文过长 —— 换号一样失败，必须留给 magpie 当「该压缩上下文」处理 */
-const TOO_LONG =
+export const TOO_LONG =
   /max_tokens|max_output_tokens|max_completion_tokens|context[_ ](?:length|window|limit)|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|maximum\s+context|too\s+many\s+(?:input\s+|prompt\s+)?tokens|token\s+limit\s+exceeded|reduce\s+the\s+length\s+of\s+the\s+messages|上下文(?:长度)?(?:超|过长)|超(?:过|出)(?:了)?(?:模型)?(?:的)?(?:最大)?上下文/i
 
 /** 这条错误文案是不是「账户没钱了」（而不是请求本身有问题） */
