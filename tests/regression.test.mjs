@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process"
 import { pathToFileURL } from "node:url"
 
 import { classifyRefusal, classifyMessage, readBodyText, bodyTimeoutResponse, rewriteRefusal } from "../src/status.mjs"
-import { normalizeUpstream, wrapSseWatchdog } from "../src/relay.mjs"
+import { normalizeUpstream, wrapSseWatchdog, IDLE_MS } from "../src/relay.mjs"
 import { pricingIndex } from "../src/pricing.mjs"
 import { makeUsage } from "../src/hooks/usage.mjs"
 import { makeModels } from "../src/hooks/models.mjs"
@@ -27,7 +27,7 @@ import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin, hasSettling, 
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureApiKey } from "../src/api.mjs"
-import { mergeModels, offlineCatalog, contextOf } from "../src/models.mjs"
+import { mergeModels, offlineCatalog, contextOf, outputOf, entryFor } from "../src/models.mjs"
 import { loadActivities, loadPricing, loadLevels } from "../src/catalog.mjs"
 import { levelText, daysToNextLevel } from "../src/activities.mjs"
 import { freeLine } from "../src/hooks/usage.mjs"
@@ -37,6 +37,7 @@ import { usageWindow, QuotaShapeError } from "../src/quota.mjs"
 import { saveGroup, defaultGroup, readGroups, pickGroup } from "../src/header-groups.mjs"
 import { ctx } from "../src/context.mjs"
 import { winBrowserCandidatePaths } from "../src/browser-login.mjs"
+import { makeConfig } from "../src/hooks/config.mjs"
 
 const tmpDirs = []
 const mkTmp = () => {
@@ -1740,4 +1741,45 @@ test("ensureApiKey：>100 令牌时无限制令牌在第 2 页也能复用，不
   assert.equal(key, "sk-page2", "第 2 页的无限制令牌必须被复用")
   assert.equal(posts, 0, "找到可复用令牌就不新建（旧代码只拉第一页 → 每次新建）")
   assert.ok(gets.some((u) => u.includes("p=1")), "必须翻到第 2 页")
+})
+
+// ── 第十九轮：全面自检修复 + 效率优化回归 ──────────────────────────────
+test("outputOf：实查上游 features.limit.output；坏值返回 0 不猜", () => {
+  assert.equal(outputOf({ features: { limit: { output: 131072 } } }), 131072)
+  assert.equal(outputOf({ features: { limit: { output: 943718 } } }), 943718)
+  assert.equal(outputOf({ features: { limit: { output: true } } }), 0, "布尔不被 Number 骗")
+  assert.equal(outputOf({ features: { limit: { output: -1 } } }), 0)
+  assert.equal(outputOf({ features: { limit: { output: " 65536 " } } }), 65536, "空白数字串合法")
+})
+test("modelEntry/entryFor：output 实查值进 limit.output，缺值退保守公式", () => {
+  const m = entryFor("qwen3.8-flash", "Qwen 3.8 Flash", false, { context: 131072, output: 131072 })
+  assert.equal(m.limit.context, 131072)
+  assert.equal(m.limit.output, 131072, "不再写死 384000（旧代码超 2.9×）")
+  const fallback = entryFor("x", "X", false, { context: 256000 })
+  assert.equal(fallback.limit.output, 256000, "无实查值退 Math.min(384000,context)")
+})
+test("静态表不放已下架 id；保留价格表确实存在的 kimi-k3.1-pro/hy4-flash", () => {
+  const ids = Object.keys(offlineCatalog(null))
+  for (const dead of ["kimi/kimi-k3", "hy3", "hy4-preview"]) assert.ok(!ids.includes(dead), `${dead} 已不在价格表，必须移除`)
+  for (const live of ["kimi-k3.1-pro", "hy4-flash"]) assert.ok(ids.includes(live), `${live} 必须保留`)
+})
+test("429 映射恒带 Retry-After，原生 429 头保留", async () => {
+  const mapped = await normalizeUpstream(jsonRes(400, { error: { message: "请求频率限制 too many requests" } }))
+  assert.equal(mapped.status, 429)
+  assert.equal(mapped.headers.get("retry-after"), "1")
+  const native = new Response("rate limit", { status: 429, headers: { "retry-after": "7" } })
+  const out = await normalizeUpstream(native)
+  assert.equal(out.status, 429)
+  assert.equal(out.headers.get("retry-after"), "7", "原生头不被覆盖")
+})
+test("SSE 空闲看门狗默认 300s（长思考不被 120s 误杀）", () => {
+  assert.equal(IDLE_MS, 300000)
+})
+test("config 默认路径同步读缓存，不发起联网（旧代码 await loadPricing 缓存过期吊 10s）", async () => {
+  const cfg = {}
+  // 用真默认路径（无 deps.loadPricing）：它只能同步读 readPricingCache，绝不 fetch。
+  const started = Date.now()
+  await makeConfig(ctx)(cfg)
+  assert.ok(Date.now() - started < 200, "config 必须瞬时完成，不等待网络")
+  assert.ok(Object.keys(cfg.provider.aipy.models).length > 0)
 })

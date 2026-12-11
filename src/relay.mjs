@@ -20,8 +20,11 @@ const envNum = (k, d) => {
 
 /** 首字节超时（响应头到达即解除）；默认 180s，慢模型不被误杀 */
 export const TTFB_MS = envNum("AIPY_TTFB_MS", 180_000)
-/** SSE body 空闲超时（只有真实 data: 帧续期）；默认 120s */
-export const IDLE_MS = envNum("AIPY_IDLE_MS", 120_000)
+/** SSE body 空闲超时（只有真实 data: 帧续期）；默认 300s。
+ *  120s 会误杀长思考/排队模型：上游推理期间只发 `: keepalive` 注释（不续期），思考超 120s
+ *  就被判空闲 error+cancel，宿主整条重试＝双倍 token+双倍等待（第十九轮）。300s 容纳绝大多数
+ *  推理思考，真挂死（连 keepalive 都没有）仍会超时。可用 AIPY_IDLE_MS 覆盖。 */
+export const IDLE_MS = envNum("AIPY_IDLE_MS", 300_000)
 
 function errorJson(status, code, message, extraHeaders = {}) {
   return new Response(JSON.stringify({ error: { message, type: code, code } }), {

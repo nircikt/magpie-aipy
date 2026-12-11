@@ -56,6 +56,17 @@ export function contextOf(m) {
   return STATIC_CONTEXT.get(String(m?.id ?? "")) ?? 1_000_000
 }
 
+/** 输出上限：实查上游 features.limit.output（第十九轮：旧代码编造 Math.min(384000,context)）。
+ *  坏值/缺字段返回 0，由 modelEntry 退保守公式——绝不拿猜的数当权威上限。 */
+export function outputOf(m) {
+  const raw = m?.features?.limit?.output
+  if (hasNum(raw)) {
+    const n = Number(raw)
+    if (n > 0 && n <= 10_000_000) return n
+  }
+  return 0
+}
+
 export function nameOf(m) {
   const id = String(m?.id ?? "")
   return String(m?.name ?? STATIC_NAME.get(id) ?? id)
@@ -66,10 +77,11 @@ export function nameOf(m) {
  * rate 只写实测过的（src/rates.mjs）—— 没量过的模型写 `stones` 展示价，
  * 不让 magpie 的路由权重吃一个猜出来的数。
  */
-export function entryFor(id, name, vision, { context, pricing } = {}) {
+export function entryFor(id, name, vision, { context, output, pricing } = {}) {
   const p = pricing?.get?.(id) ?? null
   return modelEntry(id, name, vision, {
     context: context || STATIC_CONTEXT.get(id) || 1_000_000,
+    output: output || 0,
     rate: rateOf(id)?.input,
     free: isFree(p),
     tag: !isFree(p) && isGiftFirst(p) ? GIFT_FIRST_TAG : "",
@@ -83,7 +95,7 @@ export function buildModels(live, pricing) {
   for (const m of live || []) {
     if (!isUsable(m)) continue
     const id = String(m.id)
-    out[id] = entryFor(id, nameOf(m), visionOf(m), { context: contextOf(m), pricing })
+    out[id] = entryFor(id, nameOf(m), visionOf(m), { context: contextOf(m), output: outputOf(m), pricing })
   }
   return out
 }

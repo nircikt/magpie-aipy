@@ -234,7 +234,10 @@ export function makeMethods(c, deps = {}) {
         key: apiKey,
         access: apiKey,
         refresh: tok.access_token,
-        expires: Number(tok.expires_at) || Date.now() + 30 * 86400e3,
+        // expires_at 单位自适应（第十九轮：AiPy DB 秒/毫秒口径本机无客户端可证）：
+        // <1e11 视为秒（now≈1.7e9）×1000，≥1e11 视为毫秒（now≈1.7e12）原样；缺/坏值退 30 天。
+        // 即便判错，refresh 探 /v1/models 200 后 +30d 自愈，不会冤杀。
+        expires: (() => { const n = Number(tok.expires_at); return n > 0 ? (n < 1e11 ? n * 1000 : n) : Date.now() + 30 * 86400e3 })(),
         accountId,
         uid: String(uid),
         apiKey,

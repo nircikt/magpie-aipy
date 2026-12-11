@@ -336,6 +336,9 @@ export async function rewriteRefusal(res, opts = {}) {
   headers.delete("content-encoding")
   // 排障用：上游原本是几，为什么会走到这一步（magpie 会把响应头透给客户端）
   headers.set("x-trustoken-vendor-status", String(status))
+  // 429 恒带 Retry-After（skill O9）：上游原生 429 的头已随 headers 复制保留；由 403/400
+  // 文案映射出的 429 原响应可能没有该头，补一个保守默认，避免网关 again 指数重试放大挂死。
+  if (mapped === 429 && !headers.has("retry-after")) headers.set("retry-after", "1")
   if (mapped === 402 && status === 403) {
     // 说清真因：账号还有灵石，只是本次请求预扣费超出可用余额；不是登录失效。
     // ⚠ HTTP 头值只能是 ByteString（Latin-1）：中文会被 undici 直接 TypeError，

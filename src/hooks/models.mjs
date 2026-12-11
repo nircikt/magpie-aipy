@@ -57,20 +57,22 @@ export function makeModels(c, deps = {}) {
         // finally 的 delete 跑在 set 之前（no-op），拒绝的 p 随后被 set 进 inflight 永久毒化，
         // 同 fp 后续调用永远拿拒绝 Promise、loader 不再被调（第十八轮 P2）。
         await Promise.resolve()
-        const priceMap = await pricing().catch(() => new Map())
+        // pricing 与 readModels 互不依赖且不同源（各自 TLS 握手），并行省一个串行 RTT
+        // （热 ~64ms / 本机 pricing 冷 TLS 首拉最多 ~1.3s，第十九轮效率优化）。
+        if (!apiKey) {
+          const priceMap = await pricing().catch(() => new Map())
+          return markFellBack(offlineCatalog(priceMap))
+        }
+        const [priceMap, live] = await Promise.all([
+          pricing().catch(() => new Map()),
+          readModels(apiKey, { signal }).catch(() => []),
+        ])
         const fallback = markFellBack(offlineCatalog(priceMap))
-        if (!apiKey) return fallback
         let value, ok
-        try {
-          const live = await readModels(apiKey, { signal })
-          if (live.length) {
-            value = { ...mergeModels(live, priceMap) }
-            ok = true
-          } else {
-            value = fallback
-            ok = false
-          }
-        } catch {
+        if (live.length) {
+          value = { ...mergeModels(live, priceMap) }
+          ok = true
+        } else {
           value = fallback
           ok = false
         }

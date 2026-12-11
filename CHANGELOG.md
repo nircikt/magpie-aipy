@@ -2,6 +2,15 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.19 (2026-12-11) — 全面自检：模型字段真实性 + 效率并行化
+- 修复：移除静态表中 3 个已下架 id（kimi/kimi-k3、hy3、hy4-preview，不在 70 行公开价格表）
+- 修复：limit.output 不再编造 Math.min(384000, context)，改为实查 features.limit.output（bad value 退保守公式）
+- 修复：映射出的 429 恒带 Retry-After: 1，原生 429 头保留
+- 修复：localLogin expires_at 秒/毫秒自适应（<1e11 视为秒 ×1000）
+- 效率：models 冷路径 pricing() 与 readModels() 并行；usage 刷新 self 与 checkin/tasks/levels 并行
+- 效率：SSE 空闲看门狗 120s → 300s，避免长思考只发 keepalive 被误杀后整条重试
+- 效率：config 同步读价格表缓存，不再联网吊住宿主 init
+- 测试：163/163 通过（+6 回归），scripts/check.mjs 全部通过
 ## 1.1.18 — 2026-12-11
 
 第十九轮 fresh-eyes 复审（深读 status/api/pricing/catalog/quota/aipy-remote/check）：第十八轮代码零回归，补 2 个 P2 + 契约自检增强：

@@ -106,7 +106,14 @@ export function makeUsage(c, deps = {}) {
     // ── ① 首选：账号接口（权威口径，带 used_quota） ──────────────────
     if (token) {
       try {
-        const self = await readSelf(token, auth.uid, { signal })
+        // self 与 checkin/tasks/levels 互不依赖，并行省 1 个串行 RTT（第十九轮效率优化）。
+        // self 不 catch：它失败仍走降级计费（loginError 语义不变）；其余各自 catch，抖动不影响余额主线。
+        const [self, st, tasks, levels] = await Promise.all([
+          readSelf(token, auth.uid, { signal }),
+          readCheckin(token, auth.uid, { signal }).catch(() => null),
+          readTasks(token, auth.uid, { signal }).catch(() => []),
+          readLevels().catch(() => []),
+        ])
         // 厂商没报 quota（null/缺字段/坏值）绝不填 0 当空号（skill §4 铁律②）：
         // 降级到网关计费；都没有就报未知，不构造 balance:0 窗口。
         // hasNum 统一排除 null/空串/布尔/空白/数组（Number 会把这些骗成 0，第七轮 P1）。
@@ -116,15 +123,10 @@ export function makeUsage(c, deps = {}) {
           // （第十轮 P2，第七轮 hasNum 只守了 quota）。坏值 → null，文案显示「未知」。
           const used = hasNum(self.used_quota) ? Number(self.used_quota) / QUOTA_PER_STONE : null
 
-          // 签到 / 任务 / 等级是「锦上添花」：任何一步失败都不影响余额这条主线
+          // 签到 / 任务 / 等级是「锦上添花」：字段异常不影响余额这条主线
           let badge = ""
           let extra = ""
           try {
-            const [st, tasks, levels] = await Promise.all([
-              readCheckin(token, auth.uid, { signal }).catch(() => null),
-              readTasks(token, auth.uid, { signal }).catch(() => []),
-              readLevels().catch(() => []),
-            ])
             if (st) {
               badge = freeLine({
                 checkedIn: st.checked_in_today === true,

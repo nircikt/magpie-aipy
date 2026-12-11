@@ -62,9 +62,10 @@ export const ICON =
 //   DeepSeek / Qwen / GLM / Kimi / Claude Sonnet：1M（Claude 按 200K 保守）
 //   豆包 Seed 2.x / 混元 3 / MiMo / MiniMax：256K
 //
-// ⚠ 图片能力按上游 `/v1/models` 的 modalities 声明写死：
-//   只有 qwen3.8-flash 与 kimi/kimi-k3 声明了 image；其余一律 false ——
+// ⚠ 图片能力按上游声明写死：只有 qwen3.8-flash 声明了 image；其余一律 false ——
 //   发出去会被静默路由到别的模型（比报错更难查），所以绝不猜。
+//   静态表只放上游价格表确实存在的 id：kimi/kimi-k3、hy3、hy4-preview 已不在 70 行公开
+//   价格表里（下架/改名），选中必 404 还被路由当有效权重，第十九轮移除。
 export const MODELS = [
   // 平台自营（倍率最低，免费额度优先跑这些）
   ["aipy-fast", "AiPy Fast", 256_000, false],
@@ -90,11 +91,8 @@ export const MODELS = [
   ["Doubao-Seed-2.1-Turbo", "Doubao Seed 2.1 Turbo", 256_000, false],
   ["Doubao-Seed-2.1-Pro", "Doubao Seed 2.1 Pro", 256_000, false],
   // Kimi
-  ["kimi/kimi-k3", "Kimi K3", 1_048_576, true],
   ["kimi-k3.1-pro", "Kimi K3.1 Pro", 1_048_576, false],
   // 混元
-  ["hy3", "Hunyuan 3", 256_000, false],
-  ["hy4-preview", "Hunyuan 4 Preview", 1_000_000, false],
   ["hy4-flash", "Hunyuan 4 Flash", 1_000_000, false],
   // 小米 / MiniMax / 其他
   ["xiaomi/mimo-v2.5-pro", "MiMo v2.5 Pro", 256_000, false],
@@ -112,7 +110,7 @@ import { rateOf } from "./rates.mjs"
  * model_price=0）—— 不从 rate===0 反推：rate=0 也可能只是没标价。
  * `stones` 是每 1M token 的灵石数（厂商倍率换算，见 src/pricing.mjs）。
  */
-export function modelEntry(id, name, vision, { rate = 0, context = 0, free = false, stones = null, tag = "" } = {}) {
+export function modelEntry(id, name, vision, { rate = 0, context = 0, output = 0, free = false, stones = null, tag = "" } = {}) {
   const suffix = free ? "（免费）" : tag ? `（${tag}）` : ""
   const inputMods = vision ? ["text", "image"] : ["text"]
   const entry = {
@@ -121,7 +119,10 @@ export function modelEntry(id, name, vision, { rate = 0, context = 0, free = fal
     api: { id, url: BASE, npm: SDK },
     status: "active",
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: context || 1_000_000, output: Math.min(384_000, context || 1_000_000) },
+    // output 上限优先用上游 features.limit.output 实查值（第十九轮：旧代码 Math.min(384000,context)
+    // 是编的——qwen3.8-flash 真实 131072 被抬到 384000 超 2.9×、kimi-k3.1-pro 真实 943718 被压到
+    // 384000 少 2.5×，宿主按假上限发 max_tokens 会 400 或无谓截断）。无实查值才退保守公式。
+    limit: { context: context || 1_000_000, output: output > 0 ? output : Math.min(384_000, context || 1_000_000) },
     // 顶层两种拼写都写：config 静态读 tool_call、provider.models 动态读 toolcall。
     // 只写 capabilities.toolcall 时部分宿主路径会静默关掉工具能力（skill §5 / BUG #148 同款）。
     toolcall: true,

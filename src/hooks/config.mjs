@@ -5,10 +5,13 @@
 // 拉不到就退回纯静态表 —— 两条路都不会返回空表。
 
 import { offlineCatalog } from "../models.mjs"
-import { loadPricing } from "../catalog.mjs"
+import { readPricingCache } from "../catalog.mjs"
+import { pricingIndex } from "../pricing.mjs"
 
 export function makeConfig(c, deps = {}) {
-  const pricing = deps.loadPricing ?? (() => loadPricing())
+  // config 在宿主 init 时跑，不能联网吊住初始化（旧代码 await loadPricing 缓存过期时最长 10s）。
+  // 只同步读价格表缓存补单价/免费标记，拉取刷新交给 provider.models 钩子（第十九轮效率优化）。
+  const pricing = deps.loadPricing ?? (() => pricingIndex(readPricingCache()?.list ?? []))
   return async (cfg) => {
     cfg.provider ??= {}
     if (cfg.provider[c.PROVIDER]) return
