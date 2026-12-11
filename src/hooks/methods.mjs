@@ -40,7 +40,11 @@ function backupDir() {
 }
 export function backupAuth(uid, record) {
   try {
-    const f = join(backupDir(), `aipy-auth-${String(uid || "unknown")}.json`)
+    // uid 过与 store.fileOf 同款 sanitize：掩码手机号 138****0000 的 * 是 Windows 非法文件名字符，
+    // 不滤则 writeJson 恒 false 被吞 → 该号备份永远落不了盘，「从备份恢复」找不到它（第十七轮 P2，
+    // 第十五轮 fileOf sanitize 的同族漏网：备份走裸 join 不走 fileOf）。读侧正则 ^aipy-auth-.*\.json$ 天然兼容。
+    const safeUid = String(uid || "unknown").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    const f = join(backupDir(), `aipy-auth-${safeUid}.json`)
     // 必须走 store.writeJson（唯一 tmp + rename + 0600）：裸 writeFileSync 覆盖写最终文件，
     // 进程写一半被杀（正是备份要防的宿主抹库/崩溃场景）会把该 uid 唯一备份撕成半截 JSON，
     // readNewestBackup 逐文件跳过坏文件 → 恢复入口报「没有可用的备份」（第十二轮 P2）。

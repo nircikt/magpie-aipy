@@ -60,10 +60,12 @@ async function main() {
 
   const self = await fetchSelf(token, "")
   console.log(`账号：${mask(self?.username) || self?.id}  ·  ${PROVIDER_NAME}`)
-  // used_quota 坏值（null/缺字段/空串/布尔/数组）过 hasNum，不拿 Number 骗成 0.00（第十二轮 P2，
-  // 与 usage.mjs 同口径）；quota 主线仍走 stones（缺字段时上游本就不该走到这）。
+  // used_quota / quota 坏值（null/缺字段/空串/布尔/数组）都过 hasNum，不拿 Number 骗成 0.00/NaN
+  // （第十二轮 used_quota P2 + 第十七轮 quota 本体同族补齐，与 usage.mjs 同口径）：缺字段显示「未知」，
+  // 有钱号不被谎报空号、坏值不显示 NaN。
   const usedText = hasNum(self?.used_quota) ? stones(self.used_quota).toFixed(2) : "未知"
-  console.log(`灵石：${stones(self?.quota).toFixed(2)}（累计消耗 ${usedText}）`)
+  const quotaText = hasNum(self?.quota) ? stones(self.quota).toFixed(2) : "未知"
+  console.log(`灵石：${quotaText}（累计消耗 ${usedText}）`)
 
   const levels = await loadLevels()
   const st = await checkinStatus(token, self?.id ?? "")

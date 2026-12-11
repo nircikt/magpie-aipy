@@ -22,6 +22,7 @@ import { rollInvite } from "../invite.mjs"
 import { fileOf, readJson, writeJson, removeJson } from "../store.mjs"
 import { levelName, activitySummary } from "../activities.mjs"
 import { loadActivities } from "../catalog.mjs"
+import { hasNum } from "../num.mjs"
 
 const stones = (quota) => Number(quota || 0) / QUOTA_PER_STONE
 /** 可被取消信号提前唤醒的 sleep（取消不抛错，由调用方在循环边界查 signal.aborted 退出） */
@@ -235,7 +236,7 @@ export function makeCheckin(c) {
       const gate = st?.task_gate
 
       if (st?.checked_in_today) {
-        parts.push(`今天已签到（本轮第 ${cycleDay} 天，${levelName(level)}）`)
+        parts.push(`今天已签到（本轮第 ${cycleDay} 天${hasNum(level) ? `，${levelName(level)}` : ""}）`)
       } else if (st?.need_captcha_today) {
         // 验证码只在网页端可解；插件不去猜、不去爆破，如实说清楚该去哪签
         captcha = true
@@ -255,7 +256,7 @@ export function makeCheckin(c) {
             if (total > 0) {
               claimed = true
               parts.push(
-                `签到 +${total} 灵石${milestone > 0 ? `（含里程碑加赠 ${milestone}）` : ""} · 本轮第 ${cycleDay} 天 · ${levelName(level)}`,
+                `签到 +${total} 灵石${milestone > 0 ? `（含里程碑加赠 ${milestone}）` : ""} · 本轮第 ${cycleDay} 天${hasNum(level) ? ` · ${levelName(level)}` : ""}`,
               )
             } else {
               // total_reward = 0 = 奖励被冻结：要么管理员限制，要么没完成本周期任务门槛

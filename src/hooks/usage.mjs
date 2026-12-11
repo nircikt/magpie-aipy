@@ -136,7 +136,7 @@ export function makeUsage(c, deps = {}) {
               if (st.need_captcha_today) extra += " · 今日签到需图形验证，请在网页签到"
               const gate = st.task_gate
               if (gate?.required && !gate.passed) extra += ` · 任务门槛 ${gate.done}/${gate.need}`
-              if (levels.length > 1) extra += ` · 等级 ${levelName(st.user_level)}`
+              if (levels.length > 1 && hasNum(st.user_level)) extra += ` · 等级 ${levelName(st.user_level)}`
             }
           } catch {
             // 静默：额度条不因为签到接口抖动而报错

@@ -48,7 +48,7 @@ export function readGroups() {
 export function defaultGroup() {
   const all = readGroups()
   const d = all.default
-  if (d && typeof d === "object" && !d.uid && !d.accountId) return d
+  if (d && typeof d === "object" && !Array.isArray(d) && !d.uid && !d.accountId) return d
   const g = {
     uid: "",
     accountId: "",

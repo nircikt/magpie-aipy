@@ -1556,3 +1556,97 @@ test("fetchOAuthCode：非302/302 都 cancel 响应体，不泄漏连接（第�
   assert.equal(code, "abc")
   assert.ok(cancelled >= 1, "302 成功路径也必须 cancel body")
 })
+
+// ── 第十七轮（1.1.16）─────────────────────────────────────────────────────
+
+test("usage：user_level 缺失/布尔不谎报等级（hasNum 守卫 extra 段）（第十七轮 P2）", async () => {
+  const levels = [{ level: 0, threshold: 0 }, { level: 1, threshold: 30 }]
+  const mk = (user_level) => makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 5000000, used_quota: 100 }),
+    fetchCheckin: async () => ({ checked_in_today: true, cycle_day: 3, user_level }),
+    fetchTasks: async () => [],
+    loadLevels: async () => levels,
+  })
+  const auth = (u) => async () => ({ type: "oauth", accountToken: "t-" + u, uid: "1" })
+  const miss = await mk(undefined)(auth("miss"))
+  assert.ok(!/等级/.test(miss.windows[0].display), "缺 user_level 不拼等级段（旧代码谎报凡人）")
+  const bool = await mk(true)(auth("bool"))
+  assert.ok(!/等级/.test(bool.windows[0].display), "user_level:true 不谎报筑基")
+  const ok = await mk(1)(auth("ok"))
+  assert.match(ok.windows[0].display, /等级/, "真数字仍显示等级")
+})
+
+test("daily.mjs：quota 缺字段显示未知、坏值不显示 NaN（第十七轮 P2）", () => {
+  const home = mkTmp()
+  const log = join(home, "req.log")
+  writeFileSync(log, "")
+  const daily = join(import.meta.dirname, "..", "scripts", "daily.mjs")
+  const stub = pathToFileURL(join(import.meta.dirname, "fixtures", "daily-stub.mjs")).href
+  const run = (self) => spawnSync(process.execPath, ["--import", stub, daily, "--dry-run", "--token", "tok"], {
+    env: { ...process.env, USERPROFILE: home, AIPY_TEST_LOG: log, AIPY_TEST_SELF: JSON.stringify(self) },
+    encoding: "utf8", timeout: 30_000,
+  })
+  const miss = run({ id: 1, username: "13800000000", used_quota: 100 })
+  assert.match(miss.stdout, /灵石：未知/, "缺 quota 显示未知，不谎报 0.00")
+  const bad = run({ id: 1, username: "13800000000", quota: "abc", used_quota: 100 })
+  assert.ok(!/NaN/.test(bad.stdout), "坏 quota 不显示 NaN")
+  assert.match(bad.stdout, /灵石：未知/)
+  const ok = run({ id: 1, username: "13800000000", quota: 5000000, used_quota: 100 })
+  assert.match(ok.stdout, /灵石：1000\.00/, "真 quota 正常换算")
+})
+
+test("backupAuth：uid 含 Windows 非法字符被 sanitize，备份能落盘可恢复（第十七轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    backupAuth("138****0000", { apiKey: "sk-x", uid: "138****0000", access: "at" })
+    const r = readNewestBackup()
+    assert.ok(r, "掩码手机号 uid 备份必须落盘（旧代码 * 非法 writeJson 恒 false）")
+    assert.equal(r.apiKey, "sk-x")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("defaultGroup：坏文件 default:[] 不被当合法默认组，重建客户端身份（第十七轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const dir = join(home, ".cache", "magpie")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "trustoken-header-groups.json"), JSON.stringify({ default: [] }))
+    const d = defaultGroup()
+    assert.ok(!Array.isArray(d), "default:[] 不能被当合法组返回（旧代码 headers 静默丢失且永不重建）")
+    assert.equal(d.uid, "", "重建客户端身份组")
+    assert.ok(d.version, "带客户端身份字段")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("makeCheckin：user_level 缺失/布尔不谎报等级（hasNum 守卫消息段）（第十七轮 P2）", async (t) => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  configureFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/api/user/checkin/status")) return jsonRes(200, { success: true, data: { checked_in_today: true, cycle_day: 3 } })
+    if (u.includes("/api/user/daily_tasks/status")) return jsonRes(200, { success: true, data: { tasks: [] } })
+    if (u.includes("/api/user/self")) return jsonRes(200, { success: true, data: { id: 1, quota: 100 } })
+    return jsonRes(200, { success: true, data: {} })
+  })
+  try {
+    const hook = makeCheckin({ PROVIDER: "aipy" })
+    const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u-lvl", key: "sk-x" }), {}, {})
+    for (let i = 0; i < 6; i++) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(1000) }
+    await new Promise((r) => setImmediate(r))
+    const r = await p
+    assert.ok(!/凡人/.test(r.message), "缺 user_level 不谎报凡人（旧代码 levelName(undefined)=凡人）")
+    assert.match(r.message, /今天已签到（本轮第 3 天）/)
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})

@@ -9,7 +9,9 @@ globalThis.fetch = async (url, init = {}) => {
   } catch {}
   const data = u.includes("level")
     ? { 0: { threshold: 0 }, 1: { threshold: 50 }, 2: { threshold: 300 } }
-    : []
+    : u.includes("/user/self")
+      ? JSON.parse(process.env.AIPY_TEST_SELF || "{}")
+      : []
   return new Response(JSON.stringify({ success: true, data }), {
     status: 200,
     headers: { "content-type": "application/json" },

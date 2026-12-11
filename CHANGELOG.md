@@ -2,6 +2,21 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.16 — 2026-12-11
+
+第十七轮 fresh-eyes 复审（深读 status/pricing/catalog/index/daily/aipy-local 等）：第十六轮代码零回归，补 4 个 P2（均为前轮修复的同族漏网调用点）：
+
+- **levelName 调用点补 hasNum 守卫**：十五轮 freeLine 本体已守，但 usage extra 段与 checkin 消息两处直接调 levelName，
+  user_level 缺失→凡人、true→筑基 谎报等级。三处套 hasNum 才拼等级段。
+- **daily.mjs quota 本体过 hasNum**：十二轮修了 used_quota，quota 主线仍裸 stones，缺字段显示 0.00（有钱号谎报空号）、
+  坏值显示 NaN。改 hasNum ? stones : 未知，与 usedText 同款。
+- **backupAuth 文件名 sanitize**：十五轮 fileOf sanitize 的同族漏网——备份走裸 join 不走 fileOf，uid 含 * 等非法字符时
+  writeJson 恒 false 被吞，该号备份永远落不了盘。uid 过同款 replace。
+- **defaultGroup 排除数组**：十五轮 readGroups 排除顶层数组的同族——嵌套 default:[] 被当合法默认组返回，客户端身份头
+  静默丢失且因「合法」永不重建。条件加 !Array.isArray。
+
+回归测试 146 → 151 全绿，契约自检全部通过。
+
 ## 1.1.15 — 2026-12-11
 
 第十六轮 fresh-eyes 复审（深读核心网络路径 api/checkin/relay/oauth）：第十五轮代码零回归，补 1 个 P1 + 3 个 P2：
