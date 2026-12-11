@@ -24,7 +24,7 @@ import { launchLoginWindow, aipyUserAgent, pickSessionCookie } from "../browser-
 import { fileOf, readJson, writeJson, removeJson } from "../store.mjs"
 import { readTrustokenToken } from "../aipy-local.mjs"
 import { execFileSync } from "node:child_process"
-import { readFileSync, readdirSync } from "node:fs"
+import { readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { inviteToUse, rollInvite, isKnownAccount } from "../invite.mjs"
@@ -58,7 +58,12 @@ export function readNewestBackup(dir = backupDir()) {
       try {
         const v = JSON.parse(readFileSync(join(dir, f), "utf8"))
         if (!v?.apiKey && !v?.access) continue
-        const at = Number(v.backedUpAt || 0)
+        // backedUpAt 缺省时回退文件 mtime：否则旧备份全 at=0，readdir 字典序首个胜出
+        // （按 uid 排序非时间），宿主抹库后「一键恢复」可能找回较旧账号（第十四轮 P2）。
+        let at = Number(v.backedUpAt || 0)
+        if (!at) {
+          try { at = statSync(join(dir, f)).mtimeMs } catch {}
+        }
         if (!best || at > best.at) best = { at, record: v }
       } catch {}
     }

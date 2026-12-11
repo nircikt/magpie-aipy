@@ -102,7 +102,9 @@ export function saveGroup({ uid, accountId, affCode, referral, version, appVersi
   }
   all.accounts = all.accounts || {}
   all.accounts[g.uid] = g
-  if (!all.default || all.default.uid || all.default.accountId) all.default = g
+  // 不把账号组写进 default：defaultGroup() 拒收带 uid/accountId 的默认组并重建，
+  // 写进去只会每次登录双写、default 永不稳定（第十四轮 P2）。default 恒为客户端身份组，
+  // 账号自己的组只在 all.accounts[uid]，groupFor/pickGroup 按需取用。
   writeJson(FILE(), all)
   return g
 }

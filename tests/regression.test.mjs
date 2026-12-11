@@ -7,7 +7,7 @@
 
 import { test, after } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, utimesSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { spawnSync } from "node:child_process"
@@ -30,7 +30,9 @@ import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureAp
 import { mergeModels, offlineCatalog } from "../src/models.mjs"
 import { loadActivities, loadPricing, loadLevels } from "../src/catalog.mjs"
 import { levelText } from "../src/activities.mjs"
-import { fetchOAuthCode, exchangeOAuthCode } from "../src/oauth.mjs"
+import { fetchOAuthCode, exchangeOAuthCode, codeFromLocation } from "../src/oauth.mjs"
+import { usageWindow, QuotaShapeError } from "../src/quota.mjs"
+import { saveGroup, defaultGroup, readGroups } from "../src/header-groups.mjs"
 import { ctx } from "../src/context.mjs"
 
 const tmpDirs = []
@@ -1301,4 +1303,82 @@ test("makeCheckin：②领奖中途抛错不阻断剩余 claimable（第十三�
   assert.equal(r.credit, 200, "ai_1+ai_9 各 100 灵石都到账")
   assert.equal(r.outcome, "claimed")
   assert.match(r.message, /领取异常/, "ai_5 抛错须记原因")
+})
+
+// ── 第十四轮（1.1.13）─────────────────────────────────────────────────────
+
+test("usageWindow：balance/used 坏值（null/空串/布尔/数组）构造即抛，不被 Number 骗成 0（第十四轮 P2）", () => {
+  for (const v of [null, "", false, " ", []]) {
+    assert.throws(() => usageWindow({ name: "w", balance: v }), QuotaShapeError, `balance=${JSON.stringify(v)} 应抛`)
+    assert.throws(() => usageWindow({ name: "u", used: v }), QuotaShapeError, `used=${JSON.stringify(v)} 应抛`)
+  }
+  assert.equal(usageWindow({ name: "w", balance: 100 }).balance, 100)
+  assert.equal(usageWindow({ name: "u", used: 0 }).used, 0, "真 0 仍合法")
+})
+
+test("runRemoteTask：SSE 顶层 code 信封 / 空 choices 也判败（与非 SSE 同口径）（第十四轮 P2）", async () => {
+  const sse = (b) => new Response(b, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const code = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => sse('data: {"code":500,"message":"insufficient quota"}\n\n') })
+  assert.equal(code.ok, false, "SSE 顶层 code:500 须判败")
+  const empty = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => sse('data: {"choices":[]}\n\n') })
+  assert.equal(empty.ok, false, "SSE 空 choices 无 usage 须判败")
+  const okSse = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => sse('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n') })
+  assert.equal(okSse.ok, true, "正常 SSE 仍成功")
+})
+
+test("makeModels：并发冷启动单飞，pricing 与 /v1/models 各只拉一次（第十四轮 P2）", async () => {
+  let pricingCalls = 0
+  let modelCalls = 0
+  const m = makeModels(ctx, {
+    loadPricing: async () => { pricingCalls++; await new Promise((r) => setTimeout(r, 20)); return new Map() },
+    readModels: async () => { modelCalls++; return [{ id: "aipy-fast", name: "AiPy Fast" }] },
+  })
+  const auth = { key: "k-concurrent-cold" }
+  const [a, b] = await Promise.all([m("aipy", { auth }), m("aipy", { auth })])
+  assert.equal(pricingCalls, 1, "并发共享同一次 pricing")
+  assert.equal(modelCalls, 1, "并发共享同一次 /v1/models（旧代码各拉一次）")
+  assert.ok(a["aipy-fast"])
+  assert.ok(b["aipy-fast"])
+})
+
+test("readNewestBackup：缺 backedUpAt 回退 mtime，取最新而非字典序首个（第十四轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const dir = join(home, ".cache", "magpie")
+    mkdirSync(dir, { recursive: true })
+    const fA = join(dir, "aipy-auth-1.json")
+    const fZ = join(dir, "aipy-auth-9.json")
+    writeFileSync(fA, JSON.stringify({ apiKey: "OLD", uid: "1" }))
+    writeFileSync(fZ, JSON.stringify({ apiKey: "NEW", uid: "9" }))
+    utimesSync(fA, new Date(1000000), new Date(1000000)) // 字典序在前但 mtime 旧
+    utimesSync(fZ, new Date(2000000), new Date(2000000)) // 字典序在后但 mtime 新
+    assert.equal(readNewestBackup(dir).apiKey, "NEW", "应取 mtime 最新的 NEW，不是字典序首个 OLD")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("saveGroup 不把账号组写进 default，defaultGroup 只给客户端身份（第十四轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    saveGroup({ uid: "999", accountId: "acc9", affCode: "AFF" })
+    const all = readGroups()
+    assert.equal(all.accounts["999"].uid, "999")
+    assert.ok(!all.default || (!all.default.uid && !all.default.accountId), "saveGroup 不得把账号身份写进 default（旧代码会）")
+    const d = defaultGroup()
+    assert.equal(d.uid, "", "defaultGroup 只给客户端身份")
+    assert.equal(d.accountId, "")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("codeFromLocation：大写 AIPY-PRO://OAUTH 也取 code（与粘贴回退同口径）（第十四轮 P2）", () => {
+  assert.equal(codeFromLocation("AIPY-PRO://OAUTH?code=abc123&site=cn"), "abc123")
+  assert.equal(codeFromLocation("aipy-pro://oauth?code=xyz"), "xyz")
+  assert.throws(() => codeFromLocation("https://evil.com?code=x"), /不是 aipy-pro/)
 })

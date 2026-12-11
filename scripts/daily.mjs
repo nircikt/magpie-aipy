@@ -107,7 +107,16 @@ async function main() {
       console.log(`任务：${t.title} 可领（--dry-run，跳过）`)
       continue
     }
-    const r = await claimDailyTask(token, self?.id ?? "", t.task_type)
+    let r
+    try {
+      r = await claimDailyTask(token, self?.id ?? "", t.task_type)
+    } catch (e) {
+      // 逐项容错：一次网络抛错不能炸掉整个循环让剩余 claimable 全跳过（第十四轮 P2，
+      // checkin.mjs ② 十三轮已补，脚本这条独立入口同族漏网）。脚本可重跑，记 bad continue。
+      console.log(`任务：${t.title} 领取异常 —— ${String(e?.message ?? e).slice(0, 120)}`)
+      bad++
+      continue
+    }
     if (r?.success) console.log(`任务：${t.title} +${stones(r?.data?.reward)} 灵石`)
     else {
       console.log(`任务：${t.title} 领取失败 —— ${r?.message || "未知原因"}`)

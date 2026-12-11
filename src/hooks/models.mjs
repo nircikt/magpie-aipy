@@ -46,11 +46,13 @@ export function makeModels(c, deps = {}) {
       if (hit && Date.now() - hit.at < (hit.ok ? OK_TTL : FAIL_TTL)) return hit.value
       if (st.inflight.has(fp)) return st.inflight.get(fp)
     }
-    const priceMap = await pricing().catch(() => new Map())
-    const fallback = markFellBack(offlineCatalog(priceMap))
-    if (!apiKey) return fallback
-
+    // 单飞占位必须在 await pricing 之前建立：否则两个同 key 并发调用都在 pricing 期间
+    // 穿过 inflight 检查、各自建 p 重复拉 /v1/models（第十四轮 P2）。把 pricing 挪进 p 内，
+    // inflight 同步 set，并发第二个调用直接共享同一个 p。
     const p = (async () => {
+      const priceMap = await pricing().catch(() => new Map())
+      const fallback = markFellBack(offlineCatalog(priceMap))
+      if (!apiKey) return fallback
       try {
         let value, ok
         try {
@@ -74,10 +76,10 @@ export function makeModels(c, deps = {}) {
         }
         return value
       } finally {
-        st.inflight.delete(fp)
+        if (fp) st.inflight.delete(fp)
       }
     })()
-    st.inflight.set(fp, p)
+    if (fp) st.inflight.set(fp, p)
     return p
   }
 }

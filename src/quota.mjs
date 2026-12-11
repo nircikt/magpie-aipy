@@ -15,6 +15,8 @@
 //     ],
 //   })
 
+import { hasNum } from "./num.mjs"
+
 /** 写法错误（不是上游失败）。调用方应当**重新抛出**，而不是吞成 usage.error -- 
  *  因为那是编码错误，静默掉就又会变成"GUI 坏了但日志里什么都没有"。 */
 export class QuotaShapeError extends Error {
@@ -70,7 +72,9 @@ export function usageWindow(w = {}) {
 
   // ① used 与 balance 是两种形态：钱包型（有 balance）不该给 used/limit
   if (isWallet) {
-    if (!Number.isFinite(Number(out.balance))) {
+    // hasNum 排除 null/""/false/" "/[]：Number() 会把它们骗成 0 通过 isFinite，
+    // 构造器自身的防 0 守卫就破了（第十四轮 P2，与 api.mjs 同口径）。
+    if (!hasNum(out.balance)) {
       throw new QuotaShapeError(`窗口 "${out.name ?? "?"}": balance 必须是有限数字，收到 ${out.balance}`)
     }
     out.balance = Number(out.balance)
@@ -80,7 +84,7 @@ export function usageWindow(w = {}) {
     }
   } else {
     // ② used 必填且必须是有限数字：缺了按 0% = 满额算，空号反而排到队首（AGENTS 坑 1）
-    if (!Number.isFinite(Number(out.used))) {
+    if (!hasNum(out.used)) {
       throw new QuotaShapeError(
         `窗口 "${out.name ?? "?"}": used 必填且必须是有限数字（收到 ${out.used}）。` +
         `漏了会被当成 0% = 满额，空账号反而排到路由队首（AGENTS 坑 1）`,

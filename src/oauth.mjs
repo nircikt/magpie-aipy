@@ -55,7 +55,9 @@ export function authorizeUrlFor(challenge, redirectUri = AIPY_REDIRECT_URI, aff 
 /** 从 302 的 Location 里取 code：`aipy-pro://oauth?code=xxx&site=cn` */
 export function codeFromLocation(location) {
   const loc = String(location || "")
-  if (!loc.startsWith(`${AIPY_REDIRECT_URI}?`)) {
+  // 大小写不敏感：与 methods 粘贴回退正则 /^aipy-pro:\/\/oauth\?/i 同口径，
+  // 大写 AIPY-PRO://OAUTH?code= 也能取（第十四轮 P2）。URL 解析本身scheme 不敏感。
+  if (!loc.toLowerCase().startsWith(`${AIPY_REDIRECT_URI}?`.toLowerCase())) {
     // 错误文案只留 origin+path，绝不带 query（code 会进日志/卡片，A14 卫生）
     throw new Error(`OAuth 302 的 Location 不是 aipy-pro://oauth（实际：${loc.split(/[?#]/)[0].slice(0, 120)}）`)
   }

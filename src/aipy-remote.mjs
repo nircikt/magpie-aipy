@@ -124,8 +124,17 @@ export async function runRemoteTask({
       const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
       const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
       const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0 && !TOO_LONG.test(String(errObj?.message ?? ""))
-      const isErr = errIsStr || (errObj && typeof errObj === "object" && !errIsSuccess) || j?.success === false
-      if (isErr) {
+      // 与非 SSE 分支同款判据：顶层 code 信封 + 空 choices 也要判败（第十四轮 P2，
+      // 十三轮只补了 error 对象/字符串，顶层 code/emptyChoices 同族漏网）。
+      const codeNum = j?.code != null ? Number(j.code) : null
+      const codeOk = hasNum(j?.code) && (codeNum === 0 || codeNum === 200)
+      const emptyChoices = Array.isArray(j?.choices) && j.choices.length === 0 && !j?.usage
+      const isErr =
+        errIsStr ||
+        (errObj && typeof errObj === "object" && !errIsSuccess) ||
+        j?.success === false ||
+        (codeNum != null && !codeOk && !Array.isArray(j?.choices))
+      if (isErr || emptyChoices) {
         ok = false
         break
       }

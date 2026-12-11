@@ -2,6 +2,26 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.13 — 2026-12-11
+
+第十四轮 fresh-eyes 复审（优先精读 methods/browser-login）：第十三轮代码零回归，无新 P0/P1，补 7 个 P2：
+
+- **额度构造器防 0 守卫改用 hasNum**：usageWindow 的 balance/used 校验原来用 Number.isFinite(Number(...))，
+  null/空串/布尔/空白/数组全被 Number 骗成 0 放行——守卫自身破了。改 hasNum，与 api.mjs 同口径。
+- **每日任务 SSE 判败补齐顶层 code + 空 choices**：十三轮只补了 error 对象/字符串帧，SSE 分支漏了
+  顶层 code 信封与 emptyChoices（非 SSE 分支两者都判）。复用同款判据，堵 attempted 虚增→stalled 封死同族缺口。
+- **models 单飞占位提前到 await pricing 之前**：原来 inflight 检查与设置隔着 await pricing，并发冷启动
+  两调用都穿过检查各自拉 /v1/models。把 pricing 挪进 p 内、inflight 同步 set，并发共享同一个 p。
+- **readNewestBackup 缺 backedUpAt 回退 mtime**：原来缺时间戳的旧备份全 at=0，readdir 字典序首个胜出
+  （按 uid 非时间），宿主抹库后一键恢复可能找回较旧账号。回退 statSync.mtimeMs。
+- **daily.mjs 领奖循环逐项 try/catch**：checkin ② 十三轮已补，脚本这条独立入口同族漏网；一次抛错不再
+  炸掉整个循环让剩余 claimable 全跳过。
+- **header-groups saveGroup 不再把账号组写进 default**：defaultGroup 拒收带 uid 的默认组并重建，写进去
+  只会每次登录双写、default 永不稳定。default 恒为客户端身份组，账号组只在 all.accounts[uid]。
+- **codeFromLocation 大小写不敏感**：与 methods 粘贴回退正则 /i 同口径，大写 AIPY-PRO://OAUTH 也取 code。
+
+回归测试 127 → 133 全绿，契约自检全部通过。
+
 ## 1.1.12 — 2026-12-11
 
 第十三轮 fresh-eyes 复审：第十二轮代码零回归，再补 3 个 P1 + 1 个 P2（错误语义/任务计数/领奖容错/看门狗）：
