@@ -130,7 +130,12 @@ export async function settleDailyTasks({
     }
     // 还有 claimable（领过但失败、或新结算出来的）就不算 done
     const pendingClaim = tasks.some((t) => t.status === "claimable")
-    if (taskGaps(tasks).length === 0 && !pendingClaim) return { done: true, tasks, claimed, failed: [] }
+    // 进度满但 status 还没到 claimed/claimable ＝ 服务端结算中（进度与状态是两次更新，间隔 12–20s）。
+    // 此时不能判 done：否则宿主当天不再重试，claimable 出来后无人领，零点重置即丢奖励（第九轮 P2）。
+    const settling = tasks.some(
+      (t) => Number(t.target) > 0 && Number(t.progress) >= Number(t.target) && t.status !== "claimed" && t.status !== "claimable",
+    )
+    if (taskGaps(tasks).length === 0 && !pendingClaim && !settling) return { done: true, tasks, claimed, failed: [] }
     if (Date.now() - started >= maxWaitMs) {
       return { done: false, tasks, claimed, claimFailed: failMsg.size > 0, failed: failedList(tasks, failMsg) }
     }

@@ -149,6 +149,8 @@ async function completeSignIn(c, data, meta = {}) {
 
   const known = isKnownAccount(uid)
   const ownCode = await rollInvite({ accountToken: access, uid, accountId: maskPhone(phone) || String(uid ?? "") }, { roll: !known })
+  // rollInvite 是最长 6s 的网络窗口：期间取消也不能再写分组台账（第九轮 P2，第八轮取消链残留缺口）。
+  throwIfAborted(signal)
   try {
     if (meta.group) {
       saveGroup({

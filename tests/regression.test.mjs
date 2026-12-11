@@ -28,7 +28,8 @@ import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureApiKey } from "../src/api.mjs"
 import { mergeModels, offlineCatalog } from "../src/models.mjs"
-import { loadActivities } from "../src/catalog.mjs"
+import { loadActivities, loadPricing, loadLevels } from "../src/catalog.mjs"
+import { levelText } from "../src/activities.mjs"
 import { fetchOAuthCode, exchangeOAuthCode } from "../src/oauth.mjs"
 import { ctx } from "../src/context.mjs"
 
@@ -895,6 +896,99 @@ test("浏览器登录：getCookies 后取消 → 零后续网络、不写备份�
     let backups = []
     try { backups = readdirSync(join(home, ".cache", "magpie")).filter((f) => /^aipy-auth-/.test(f)) } catch {}
     assert.equal(backups.length, 0, "取消后不能写账号备份")
+  } finally {
+    process.env.USERPROFILE = oldProfile
+  }
+})
+
+// ── 第九轮（1.1.8）──────────────────────────────────────────────────────
+
+test("settleDailyTasks：进度满但未结算（in_progress 5/5）→ 不判 done，继续轮询（第九轮 P2）", async () => {
+  let statusCalls = 0
+  const r = await settleDailyTasks({
+    status: async () => { statusCalls++; return [{ task_type: "t1", title: "T", status: "in_progress", progress: 5, target: 5 }] },
+    claim: async () => ({ success: true, data: { reward: 10000 } }),
+    maxWaitMs: 60, intervalMs: 5, sleepFn: async () => {},
+  })
+  assert.equal(r.done, false, "结算中判 done 会让奖励孤儿化（claimable 后无人领，零点重置丢失）")
+  assert.ok(statusCalls >= 2, "应继续轮询而不是立即返回")
+  assert.equal(r.claimed.length, 0)
+})
+
+test("loadPricing：成功空数组写空缓存并返回空，不复旧价格表（第九轮 P2）", async () => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const f = fileOf("pricing", { siteId: "aipy" })
+    mkdirSync(dirname(f), { recursive: true })
+    writeJson(f, { at: "2000-01-01T00:00:00.000Z", list: [{ model_name: "m", model_ratio: 0, model_price: 0 }] })
+    const idx = await loadPricing({ force: true, loader: async () => [] })
+    assert.equal(idx.size, 0, "成功的空价格表就是真相")
+    const saved = readJson(f, null)
+    assert.deepEqual(saved.list, [])
+    assert.ok(Date.parse(saved.at) > Date.parse("2020-01-01"), "缓存时间要更新，否则 TTL 永远过期")
+    let hits = 0
+    const idx2 = await loadPricing({ loader: async () => { hits++; return [] } })
+    assert.equal(hits, 0, "TTL 内不重拉")
+    assert.equal(idx2.size, 0)
+    const idx3 = await loadPricing({ force: true, loader: async () => { throw new Error("down") } })
+    assert.equal(idx3.size, 0, "异常回退缓存（此时是空表）")
+  } finally {
+    process.env.USERPROFILE = oldProfile
+  }
+})
+
+test("loadLevels：成功空表不缓存、回退实测默认；上游恢复即取新表（第九轮 P2）", async () => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const out = await loadLevels({ loader: async () => ({}) })
+    assert.equal(out.length, 3, "空表回退 DEFAULT_LEVELS（0/50/300）")
+    assert.equal(readJson(fileOf("levels", { siteId: "aipy" }), null), null, "空表不能写缓存锁死 6h")
+    const out2 = await loadLevels({ loader: async () => ({ 0: { threshold: 0 }, 1: { threshold: 50 }, 2: { threshold: 300 }, 3: { threshold: 600 } }) })
+    assert.equal(out2.length, 4, "上游恢复后立即取真实表")
+  } finally {
+    process.env.USERPROFILE = oldProfile
+  }
+})
+
+test("levelText：空门槛表不谎报「已满级」（第九轮 P2）", () => {
+  assert.equal(levelText(63, []), "凡人（已签 63 天）")
+  assert.equal(levelText(63, undefined), "凡人（已签 63 天）")
+  assert.match(levelText(63, [{ level: 0, threshold: 0 }, { level: 1, threshold: 50 }, { level: 2, threshold: 300 }]), /还差 237 天/)
+})
+
+test("浏览器登录：rollInvite 期间取消 → 不写分组台账、不写备份、返回 failed（第九轮 P2）", async () => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  const ac = new AbortController()
+  let selfCalls = 0
+  configureFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/api/oauth/token")) return jsonRes(200, { access_token: "at", refresh_token: "rt", expires_in: 2592000 })
+    if (u.includes("authorize")) return new Response(null, { status: 302, headers: { location: "aipy-pro://oauth?code=abc" } })
+    if (u.includes("/api/user/self")) {
+      selfCalls++
+      if (selfCalls >= 2) ac.abort() // 第二次 self 是 rollInvite：期间宿主取消
+      return jsonRes(200, { success: true, data: { id: 777, username: "13800001111", quota: 100 } })
+    }
+    if (u.includes("/api/token/")) return jsonRes(200, { success: true, data: [{ status: 1, key: "sk-clean", unlimited_quota: true, model_limits_enabled: false, allow_ips: "", expired_time: -1 }] })
+    return jsonRes(200, { success: true, data: {} })
+  })
+  try {
+    const win = { async waitForLogin() {}, async getCookies() { return [{ name: "session", value: "s1", domain: ".trustoken.cn" }] }, async close() {} }
+    const methods = makeMethods(ctx, { launchWindow: async () => win })
+    const auth = await methods[2].authorize()
+    const out = await auth.callback({ signal: ac.signal })
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /登录已取消/)
+    const dir = join(home, ".cache", "magpie")
+    let leaked = []
+    try { leaked = readdirSync(dir).filter((f) => readFileSync(join(dir, f), "utf8").includes('"777"')) } catch {}
+    assert.deepEqual(leaked, [], "取消后分组台账/备份都不能写被取消账号的身份")
   } finally {
     process.env.USERPROFILE = oldProfile
   }

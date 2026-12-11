@@ -45,7 +45,9 @@ export async function loadPricing(opts = {}) {
   if (!force && fresh) return pricingIndex(cached.list)
   try {
     const list = await loader()
-    if (!list.length) return cached ? pricingIndex(cached.list) : new Map()
+    // 成功的合法数组（含空数组＝厂商清空价格表）都写缓存并返回；仅异常/非法形状回退旧缓存。
+    // 否则空成功不更新 at → TTL 永远过期 → 旧价格表无限期复活、免费标记/单价失真（第九轮 P2）。
+    if (!Array.isArray(list)) return cached ? pricingIndex(cached.list) : new Map()
     writePricingCache(list)
     return pricingIndex(list)
   } catch {
@@ -108,6 +110,11 @@ export async function loadLevels(opts = {}) {
   if (fresh && Array.isArray(cached.list)) return cached.list
   try {
     const list = levelThresholds(await loader())
+    // 成功空表（功能关闭/异常态）不写缓存：否则 6h TTL 内上游恢复也仍返空，
+    // 且 levelText 对空门槛表谎报「已满级」（第九轮 P2）。回退旧非空缓存或实测默认值。
+    if (!list.length) {
+      return Array.isArray(cached?.list) && cached.list.length ? cached.list : levelThresholds(DEFAULT_LEVELS)
+    }
     writeJson(LEVEL_FILE(), { at: new Date().toISOString(), list })
     return list
   } catch {

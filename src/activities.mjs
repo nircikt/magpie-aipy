@@ -143,8 +143,10 @@ export function daysToNextLevel(day, thresholds) {
 /** `筑基（已签 63 天，距金丹还差 237 天）` */
 export function levelText(day, thresholds) {
   const cur = levelOf(day, thresholds)
-  const gap = daysToNextLevel(day, thresholds)
   const name = levelName(cur.level)
+  // 空门槛表＝等级读不到，不能谎报「已满级」（第九轮 P2）。
+  if (!Array.isArray(thresholds) || thresholds.length === 0) return `${name}（已签 ${num(day)} 天）`
+  const gap = daysToNextLevel(day, thresholds)
   if (gap === null) return `${name}（已签 ${num(day)} 天，已满级）`
   return `${name}（已签 ${num(day)} 天，距${levelName(cur.level + 1)}还差 ${gap} 天）`
 }
