@@ -88,6 +88,12 @@ function buildPlugin(c) {
         refresh: makeRefresh(c),
         loader: makeLoader(c, { fetchImpl }),
         usage: makeUsage(c, { cardActions: input?.magpie?.cardActions === true }),
+        // usage.actions 声明的按钮的执行体（契约 ⑨b）：url 只能从这里返回（https）。
+        // 宿主只执行本次声明过的 id；未声明的 id 一律回失败文案，不做任何写操作。
+        action: async (_getAuth, _provider, { id } = {}) => {
+          if (id === "open_checkin") return { url: `${c.WEB}/activity-center` }
+          return { message: `未知动作 ${String(id).slice(0, 40)}` }
+        },
         checkin: makeCheckin(c),
       },
 

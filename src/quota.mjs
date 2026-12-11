@@ -43,6 +43,13 @@ export function toIso(value, field = "time") {
     return d.toISOString()
   }
   const s = String(value).trim()
+  // 数字字符串时间戳（"1798732800"）：Date.parse 对纯数字串不可靠（V8 当无效输入），
+  // 不接住会抛 QuotaShapeError → 整条窗口被丢（r22 自检）。9–13 位按秒/毫秒自适应。
+  if (/^\d{9,13}$/.test(s)) {
+    const n = Number(s)
+    const d = new Date(n < 1e12 ? n * 1000 : n)
+    if (!Number.isNaN(d.getTime())) return d.toISOString()
+  }
   // 先原样试（ISO），再试「2026-10-28 23:59:59」这种厂商原样格式
   const direct = Date.parse(s)
   if (!Number.isNaN(direct)) return new Date(direct).toISOString()

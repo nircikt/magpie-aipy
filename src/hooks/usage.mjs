@@ -46,7 +46,9 @@ export function usageErrorText(e) {
   const lower = raw.toLowerCase()
   if (/timeout|timed?\s*out|etimedout/.test(lower)) return `上游接口超时，请稍后刷新重试（${raw}）`
   if (/enotfound|eai_again|getaddrinfo|network|fetch failed|econnreset|socket/.test(lower)) return `网络连不上爱派接口，请检查网络/代理后重试（${raw}）`
-  if (/invalid|unauthor|401|token/.test(lower)) return `账号令牌可能已失效，请重新登录爱派账号（${raw}）`
+  // 令牌类要收窄：裸 "invalid"/"token" 会把「Invalid model」这类与登录无关的错误
+  // 误标成「请重新登录」（r22 自检）。只认明确的鉴权失败信号。
+  if (/\b401\b|unauthorized|invalid[ _-]?(api[ _-]?)?(token|key)|(token|key)[ _-]?(invalid|expired)|access token|令牌.{0,6}(无效|失效)/.test(lower)) return `账号令牌可能已失效，请重新登录爱派账号（${raw}）`
   if (/rate.?limit|429|too many requests/.test(lower)) return `爱派接口限流，请稍后再试（${raw}）`
   return raw
 }
@@ -78,10 +80,10 @@ export function freeLine({ checkedIn, cycleDay, level, tasks }) {
 
 export function makeUsage(c, deps = {}) {
   // 卡片按钮只在宿主明确声明支持时才给出（契约 §P4.3：magpie?.cardActions===true）。
-  // 声明了却没有 action() handler = 死按钮，所以这里给的是 HTTPS URL 型动作（宿主直接打开，
-  // 不走 handler），不引入不可执行的假按钮。
+  // 声明字段只有 {id,label,confirm}——url 属于 auth.action() 的返回值，写进声明会被宿主
+  // 忽略、点击时无 handler 可执行 = 死按钮（r22 自检修复）。handler 在 index.mjs auth.action。
   const actions = deps.cardActions === true
-    ? [{ id: "open_checkin", label: "去爱派签到", confirm: "将打开爱派官网签到页（浏览器），不会代为签到或领取验证码。", url: `${c.WEB}/activity-center` }]
+    ? [{ id: "open_checkin", label: "去爱派签到", confirm: "将打开爱派官网签到页（浏览器），不会代为签到或领取验证码。" }]
     : undefined
   const withActions = (u) => (actions ? { ...u, actions } : u)
   // 依赖可注入：离线测试不该打真上游

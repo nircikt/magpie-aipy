@@ -446,7 +446,7 @@ export function makeCheckin(c) {
       }
 
       // 每天顺带滚一次邀请码（签到是每天必跑的那个钩子）
-      const ownInvite = await rollInvite(auth)
+      const ownInvite = await rollInvite(auth, { signal })
       if (ownInvite) parts.push(`邀请码 ${ownInvite}`)
 
       // ── ④ 活动：只报「进行中 / 快截止」，不代替用户报名 ──────────────

@@ -1,3 +1,13 @@
+## 1.1.21
+
+- 移除独立 tools 插件包（按用户要求，功能回归插件本体）。
+- 修复 r21 引入的死按钮：usage.actions 声明误带 url 且无 handler；url 改由 auth.action 返回（契约 ⑨b）。
+- toIso 接住数字字符串时间戳（9–13 位秒/毫秒自适应），不再抛掉整条窗口。
+- codeFromLocation 手工解析 query：裸 + 不再被解码成空格（base64 code 防御）。
+- usageErrorText 令牌类判定收窄：Invalid model 等与登录无关的错误不再误标「请重新登录」。
+- rollInvite 合并外部取消信号：宿主取消签到时立即中断，不再多挂 6 秒。
+- inviteToUse 移除从未使用的 locked 参数。
+- 回归 172/172 + scripts/check.mjs 全绿。
 ## 1.1.20
 
 - 新增独立 tools 插件包 `tools/`：5 个工具（quota/site_status/register_reward/invitations/activities），凭据读 magpie 已登录 aipy 账号，全部透传 ctx.abort（55s 限时），results 不回显 token。

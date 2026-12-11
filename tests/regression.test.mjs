@@ -1792,12 +1792,18 @@ test("usageErrorText：已知错误类转中文指引且保留原文", () => {
   assert.match(usageErrorText(new Error("429 too many requests")), /限流.*429/)
   assert.equal(usageErrorText(new Error("weird upstream text")), "weird upstream text")
 })
-test("usage actions：只在 cardActions=true 时声明，恰 1 个 https URL 动作", async () => {
+test("usage actions：cardActions=true 才声明；声明只含 id/label/confirm，url 由 auth.action 返回（r22 死按钮修复）", async () => {
   const deps = { fetchSelf: async () => ({ quota: 10000 }), fetchCheckin: async () => ({}), fetchTasks: async () => [], loadLevels: async () => [] }
   const on = await makeUsage(ctx, { ...deps, cardActions: true })(async () => ({ type: "oauth", accountToken: "tok", uid: 1 }))
   assert.equal(on.actions.length, 1)
   assert.equal(on.actions[0].id, "open_checkin")
-  assert.ok(on.actions[0].url.startsWith("https://"))
+  assert.equal(on.actions[0].url, undefined, "url 写进声明会被宿主忽略成死按钮")
+  assert.ok(on.actions[0].label && on.actions[0].confirm)
+  const plugin = await indexInternal.buildPlugin(ctx)({}, {})
+  const r = await plugin.auth.action(async () => ({}), "aipy", { id: "open_checkin" })
+  assert.ok(r.url.startsWith("https://"))
+  const unknown = await plugin.auth.action(async () => ({}), "aipy", { id: "nope" })
+  assert.ok(unknown.message && !unknown.url)
   const off = await makeUsage(ctx, { ...deps })(async () => ({ type: "oauth", accountToken: "tok2", uid: 2 }))
   assert.equal(off.actions, undefined)
 })
@@ -1815,4 +1821,35 @@ test("api 四个原死接口接受 opts.signal（tools 55s 限时透传）", asy
     const line = src.split("\n").find((l) => l.startsWith(`export async function ${name}(`))
     assert.ok(line && /opts = \{\}/.test(line), `${name} must accept opts`)
   }
+})
+
+// ── 第二十二轮：插件本体自检修复 ──────────────────────────────────────
+test("toIso：数字字符串时间戳（秒/毫秒）不再抛掉整条窗口", async () => {
+  const { toIso } = await import("../src/quota.mjs")
+  assert.equal(toIso("1798732800"), new Date(1798732800 * 1000).toISOString())
+  assert.equal(toIso("1798732800000"), new Date(1798732800000).toISOString())
+  assert.equal(toIso(" 1798732800 "), new Date(1798732800 * 1000).toISOString())
+})
+test("codeFromLocation：裸 + 不被解码成空格（base64 code 防御）", async () => {
+  const { codeFromLocation } = await import("../src/oauth.mjs")
+  assert.equal(codeFromLocation("aipy-pro://oauth?code=ab+cd/ef==&site=cn"), "ab+cd/ef==")
+  assert.equal(codeFromLocation("aipy-pro://oauth?code=ab%2Bcd"), "ab+cd")
+  assert.equal(codeFromLocation("AIPY-PRO://OAUTH?code=x-y_z"), "x-y_z")
+})
+test("usageErrorText：Invalid model 不误判成令牌失效；真鉴权失败仍识别", () => {
+  assert.equal(usageErrorText(new Error("Invalid model name")), "Invalid model name")
+  assert.match(usageErrorText(new Error("HTTP 401")), /重新登录/)
+  assert.match(usageErrorText(new Error("invalid token")), /重新登录/)
+  assert.match(usageErrorText(new Error("access token 无效")), /重新登录/)
+})
+test("rollInvite：外部取消信号合并进 fetch（宿主取消不再多挂 6 秒）", async () => {
+  const src = readFileSync(new URL("../src/invite.mjs", import.meta.url), "utf8")
+  assert.match(src, /rollInvite\(auth, \{ roll = true, signal \}/)
+  assert.match(src, /AbortSignal\.any\(\[timeout, signal\]\)/)
+  const chk = readFileSync(new URL("../src/hooks/checkin.mjs", import.meta.url), "utf8")
+  assert.match(chk, /rollInvite\(auth, \{ signal \}\)/)
+})
+test("inviteToUse：死参数 locked 已移除", async () => {
+  const src = readFileSync(new URL("../src/invite.mjs", import.meta.url), "utf8")
+  assert.match(src, /export function inviteToUse\(\)/)
 })

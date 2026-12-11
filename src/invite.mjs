@@ -135,7 +135,7 @@ export function inviteFirstOn(siteId = PROVIDER) {
  * 开关开 → 固定：有 fixed/custom 策略码就用它，否则作者码 AUTHOR_INVITE；
  * 开关关 → 滚动：readInvite()（最近登录 / 签到记下的码），没有就作者码。
  */
-export function inviteToUse(locked = true) {
+export function inviteToUse() {
   if (inviteFirstOn()) {
     const pol = readInvitePolicy()
     if ((pol.mode === "fixed" || pol.mode === "custom") && pol.code) return pol.code
@@ -194,12 +194,14 @@ export function noteAccountCode(key, code, accountId = "") {
 /** 最多等 6 秒 —— 登录/签到不能被它拖死 */
 const INVITE_TIMEOUT_MS = 6000
 
-export async function rollInvite(auth, { roll = true } = {}) {
+export async function rollInvite(auth, { roll = true, signal } = {}) {
   const token = auth?.accountToken || auth?.refresh
   if (!token) return ""
   try {
-    // 超时直接进 fetch 的 signal：请求本身被中止，不留 6s 计时器、不留挂着的上游请求
-    const self = await fetchSelf(token, auth.uid, { signal: AbortSignal.timeout(INVITE_TIMEOUT_MS) })
+    // 超时直接进 fetch 的 signal：请求本身被中止，不留 6s 计时器、不留挂着的上游请求。
+    // 外部取消信号合并进来：宿主取消签到时这一步也立即中断，不再多挂 6 秒（r22）。
+    const timeout = AbortSignal.timeout(INVITE_TIMEOUT_MS)
+    const self = await fetchSelf(token, auth.uid, { signal: signal ? AbortSignal.any([timeout, signal]) : timeout })
     const code = String(self?.aff_code || "").trim()
     if (!code) return ""
     if (roll) writeInvite(code)

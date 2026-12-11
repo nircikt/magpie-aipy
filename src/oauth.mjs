@@ -61,7 +61,18 @@ export function codeFromLocation(location) {
     // 错误文案只留 origin+path，绝不带 query（code 会进日志/卡片，A14 卫生）
     throw new Error(`OAuth 302 的 Location 不是 aipy-pro://oauth（实际：${loc.split(/[?#]/)[0].slice(0, 120)}）`)
   }
-  const code = new URL(loc).searchParams.get("code") || ""
+  // 手工取 code：URLSearchParams 会把裸 `+` 解码成空格——code 若是标准 base64（含 +）
+  // 会被腐蚀换 token 必败（r22 自检；当前厂商发 base64url 无 +，属防御性修复）。
+  // decodeURIComponent 只解 %XX，不动 +。
+  const q = loc.slice(loc.indexOf("?") + 1).split("#")[0]
+  let code = ""
+  for (const pair of q.split("&")) {
+    const i = pair.indexOf("=")
+    if (i > 0 && pair.slice(0, i) === "code") {
+      try { code = decodeURIComponent(pair.slice(i + 1)) } catch { code = pair.slice(i + 1) }
+      break
+    }
+  }
   if (!code) throw new Error("OAuth 302 的 Location 里没有 code")
   return code
 }
