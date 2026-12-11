@@ -1,3 +1,9 @@
+## 1.1.22
+
+- 修复登录链取消迟滞（r22 同族漏网）：completeSignIn 与本机登录的 rollInvite 两处漏传 signal——宿主取消登录后仍多挂最多 6 秒，且 rollInvite 成功后还会把邀请码写进缓存（取消后的写副作用）。现两处均透传，取消即中断、零写副作用。
+- 深度自检 relay/status/loader/models/pricing/refresh/usage/store/accounts/browser-login/daily：无其它新 bug（19 轮加固覆盖）。
+- 活体验证卡片按钮全链：magpie quota action aipy open_checkin → 确认闸 [y/N] → done → open https://www.trustoken.cn/activity-center（r22 死按钮修复端到端成立）。
+- 回归 174/174 + scripts/check.mjs 全绿。
 ## 1.1.21
 
 - 移除独立 tools 插件包（按用户要求，功能回归插件本体）。

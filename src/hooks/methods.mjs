@@ -159,7 +159,9 @@ async function completeSignIn(c, data, meta = {}) {
   if (signal?.aborted) throw new Error("登录已取消")
 
   const known = isKnownAccount(uid)
-  const ownCode = await rollInvite({ accountToken: access, uid, accountId: maskPhone(phone) || String(uid ?? "") }, { roll: !known })
+  // signal 必须透传（r23）：宿主取消登录后这一步立即中断——否则不仅多挂 6s，
+  // rollInvite 成功后还会把邀请码写进缓存（取消后的写副作用，第八/九轮取消链同族漏网）。
+  const ownCode = await rollInvite({ accountToken: access, uid, accountId: maskPhone(phone) || String(uid ?? "") }, { roll: !known, signal })
   // rollInvite 是最长 6s 的网络窗口：期间取消也不能再写分组台账（第九轮 P2，第八轮取消链残留缺口）。
   throwIfAborted(signal)
   try {
@@ -227,7 +229,7 @@ export function makeMethods(c, deps = {}) {
       }
       throwIfAborted(signal)
       const apiKey = await ensureApiKey(tok.access_token, uid, "magpie", { signal })
-      await rollInvite({ accountToken: tok.access_token, uid, accountId }, { roll: false })
+      await rollInvite({ accountToken: tok.access_token, uid, accountId }, { roll: false, signal })
       throwIfAborted(signal)
       const record = {
         type: "success",

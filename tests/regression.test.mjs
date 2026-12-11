@@ -1853,3 +1853,18 @@ test("inviteToUse：死参数 locked 已移除", async () => {
   const src = readFileSync(new URL("../src/invite.mjs", import.meta.url), "utf8")
   assert.match(src, /export function inviteToUse\(\)/)
 })
+
+// ── 第二十三轮：登录链取消迟滞（r22 同族漏网） ────────────────────────
+test("登录链 rollInvite 两处均透传 signal（取消即中断，不再写邀请码缓存）", async () => {
+  const src = readFileSync(new URL("../src/hooks/methods.mjs", import.meta.url), "utf8")
+  const calls = src.split("\n").filter((l) => l.includes("await rollInvite("))
+  assert.equal(calls.length, 2, "登录链恰两处 rollInvite（completeSignIn + localLogin）")
+  for (const l of calls) assert.match(l, /signal/, `rollInvite 必须带 signal：${l.trim().slice(0, 80)}`)
+})
+test("rollInvite：已取消的 signal 进去即返回空串、不发请求不写缓存", async () => {
+  const { rollInvite } = await import("../src/invite.mjs")
+  const ctl = new AbortController()
+  ctl.abort()
+  const code = await rollInvite({ accountToken: "tok", uid: "1" }, { signal: ctl.signal })
+  assert.equal(code, "")
+})
