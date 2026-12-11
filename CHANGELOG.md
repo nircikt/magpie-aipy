@@ -1,3 +1,7 @@
+## 1.1.29
+
+- 测试卫生修复（1.1.28 自愈备份的伴生问题，发布后复查发现）：checkin 测试夹具（uid u1 / key sk-x）经新增的自愈备份写进了真实 ~/.cache/magpie（aipy-auth-u1.json）。readNewestBackup 要求 apiKey/access，u1 只有 key 被跳过——恢复入口未受实际影响，但测试不应触碰用户真实缓存目录。makeCheckin(c, deps={}) 增加 backup 注入（默认 backupAuth），6 处测试调用点全部传 noop；已删除污染夹具，全套件重跑后不再出现。生产路径（daily/宿主签到）仍走真实备份。
+- 回归 186/186 + scripts/check.mjs 全绿；真实备份目录仅剩 aipy-auth-195965.json（本机账号）。
 ## 1.1.28
 
 - 修复「从备份恢复」对老导入号无物可找（r29 活体证据：~/.cache/magpie 无任何 aipy-auth-*.json，readNewestBackup()=null）：备份只在登录路径写，备份代码引入前导入的号从不补写，宿主抹库/换机后第四登录入口失效。签到钩子每日自愈备份——凭据齐全（uid+apiKey）即 backupAuth(uid, auth) 覆盖补写，不需重新登录。活体前后对照：before backup=false → makeCheckin 一次 → after backup=true uidMatch=true hasApiKey+accountToken=true。

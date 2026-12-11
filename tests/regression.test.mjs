@@ -758,7 +758,7 @@ test("makeCheckin：②领奖失败 + 无任务 gap → outcome failed（第六�
     if (u.includes("/api/user/daily_tasks/claim")) return j({ success: false, message: "操作太快了，稍后再试" })
     return j({ success: true, data: {} })
   })
-  const hook = makeCheckin({ PROVIDER: "aipy" })
+  const hook = makeCheckin({ PROVIDER: "aipy" }, { backup: () => {} })
   const r = await hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
   assert.equal(r.outcome, "failed", "领奖失败且无 gap 时必须 failed 让宿主当天重试，不能 done")
   assert.match(r.message, /领取失败/)
@@ -1022,7 +1022,7 @@ test("makeCheckin：满进度未结算（无缺口无 claimable）→ 进 settle
     if (u.includes("/api/user/self")) return jsonRes(200, { success: true, data: { id: 1, quota: 100 } })
     return jsonRes(200, { success: true, data: {} })
   })
-  const hook = makeCheckin({ PROVIDER: "aipy" })
+  const hook = makeCheckin({ PROVIDER: "aipy" }, { backup: () => {} })
   const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
   // 推进 mocked 时钟越过 settle 的 120s 上限；每步用真实 setImmediate 冲刷微任务（fetch 桩）
   for (let i = 0; i < 12; i++) {
@@ -1123,7 +1123,7 @@ test("makeCheckin：stalledToday + 满进度纯结算（need=0）→ 照常轮�
       if (u.includes("/api/user/self")) return jsonRes(200, { success: true, data: { id: 1, quota: 100 } })
       return jsonRes(200, { success: true, data: {} })
     })
-    const hook = makeCheckin({ PROVIDER: "aipy" })
+    const hook = makeCheckin({ PROVIDER: "aipy" }, { backup: () => {} })
     const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid, key: "sk-x" }), {}, {})
     for (let i = 0; i < 12; i++) {
       await new Promise((r) => setImmediate(r))
@@ -1302,7 +1302,7 @@ test("makeCheckin：②领奖中途抛错不阻断剩余 claimable（第十三�
     }
     return j({ success: true, data: {} })
   })
-  const hook = makeCheckin({ PROVIDER: "aipy" })
+  const hook = makeCheckin({ PROVIDER: "aipy" }, { backup: () => {} })
   const r = await hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
   assert.ok(claimCalls.includes("daily_ai_9"), "ai_5 抛错后 ai_9 仍须尝试（旧代码整块穿出）")
   assert.equal(r.credit, 200, "ai_1+ai_9 各 100 灵石都到账")
@@ -1534,7 +1534,7 @@ test("makeCheckin：settle 等待中被取消 + 零领取 → outcome failed 不
   })
   try {
     const ac = new AbortController()
-    const hook = makeCheckin({ PROVIDER: "aipy" })
+    const hook = makeCheckin({ PROVIDER: "aipy" }, { backup: () => {} })
     const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u-cancel", key: "sk-x" }), {}, { signal: ac.signal })
     for (let i = 0; i < 3; i++) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(1000) }
     ac.abort(new Error("user_cancel"))
@@ -1642,7 +1642,7 @@ test("makeCheckin：user_level 缺失/布尔不谎报等级（hasNum 守卫消�
     return jsonRes(200, { success: true, data: {} })
   })
   try {
-    const hook = makeCheckin({ PROVIDER: "aipy" })
+    const hook = makeCheckin({ PROVIDER: "aipy" }, { backup: () => {} })
     const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u-lvl", key: "sk-x" }), {}, {})
     for (let i = 0; i < 6; i++) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(1000) }
     await new Promise((r) => setImmediate(r))
@@ -2000,5 +2000,6 @@ test("backupAuth/readNewestBackup：临时目录回环——掩码 uid 落盘、
 test("checkin 钩子：每日自愈备份接线（老导入号不需重新登录即有备份）", async () => {
   const src = readFileSync(new URL("../src/hooks/checkin.mjs", import.meta.url), "utf8")
   assert.match(src, /import \{ backupAuth \} from "\.\/methods\.mjs"/)
-  assert.match(src, /if \(uid && apiKey\) backupAuth\(uid, auth\)/, "凭据齐全才补写")
+  assert.match(src, /if \(uid && apiKey\) backup\(uid, auth\)/, "凭据齐全才补写")
+  assert.match(src, /const backup = deps\.backup \?\? backupAuth/, "测试可注入 noop，夹具不落真实缓存目录")
 })

@@ -212,7 +212,9 @@ export function nextBeijing8(now = Date.now()) {
   return open
 }
 
-export function makeCheckin(c) {
+export function makeCheckin(c, deps = {}) {
+  // 测试注入 noop，避免夹具写进真实 ~/.cache/magpie（r29：u1 夹具污染事故）
+  const backup = deps.backup ?? backupAuth
   return async (getAuth, _provider, opts = {}) => {
     const auth = await getAuth()
     const signal = opts?.signal
@@ -229,7 +231,7 @@ export function makeCheckin(c) {
     // 自愈备份（r29）：备份只在登录路径写——备份代码引入前导入的老号永远没有备份，
     // 「从备份恢复」对它们无物可找。签到每天必跑，凭据齐全就补写一份（覆盖旧备份保持新鲜），
     // 宿主抹库/换机后一键找回不再要求先重新登录。写失败不影响签到（backupAuth 内部吞错）。
-    if (uid && apiKey) backupAuth(uid, auth)
+    if (uid && apiKey) backup(uid, auth)
 
     const parts = []
     let credit = 0
