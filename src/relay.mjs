@@ -11,6 +11,7 @@
 // ⚠ 绝不把 SSE 干流读干再重包（假流式）：看门狗只旁路监测字节，原样 enqueue。
 
 import { classifyMessage, rewriteRefusal, readBodyText, bodyTimeoutResponse } from "./status.mjs"
+import { hasNum } from "./num.mjs"
 
 const envNum = (k, d) => {
   const n = Number(process.env[k])
@@ -140,17 +141,19 @@ async function normalize200Json(res) {
   // 成功码认 0 与 200（含字符串 "200"/"0"，skill F3）：{code:"200",message:"success"}
   // 这类成功信封不是错误，误判 502 会把正常响应当上游故障。
   const codeNum = parsed?.code != null ? Number(parsed.code) : null
-  const codeOk = codeNum === 0 || codeNum === 200
+  // codeOk 前先过 hasNum：code:""/false/[] 被 Number() 骗成 0 会当成功透传错误信封（第七轮 P2）。
+  const codeOk = hasNum(parsed?.code) && (codeNum === 0 || codeNum === 200)
   // 嵌套 error.code 也可能是字符串成功码 "0"/"200"（{error:{code:"0",message:"success"}}）；
   // 仅当 code 是成功码且 message 不是已知错误文案时豁免，避免掩盖真错误（如 code:0 但「余额不足」）。
   const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
-  const errIsSuccess = (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
+  const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
   // 字符串 error 信封（OpenAI legacy / 部分代理：{"error":"余额不足，请充值"}）也是错误，
   // 漏判会 200 透传被宿主当 completion 解析（第六轮 P2）。
   const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
   const isErr =
     errIsStr ||
-    (errObj && typeof errObj === "object" && (errObj.message || errObj.code) && !errIsSuccess) ||
+    // error 为对象即视为错误（含 {} / 只有 type 的壳），成功码豁免仍保留（第七轮 P2）。
+    (errObj && typeof errObj === "object" && !errIsSuccess) ||
     parsed?.success === false ||
     (codeNum != null && !codeOk && !Array.isArray(parsed?.choices))
   if (isErr) {

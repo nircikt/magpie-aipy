@@ -16,6 +16,7 @@ import { createHash } from "node:crypto"
 import { fetchSelf, fetchBillingBalance, isAccountLoginDead, checkinStatus, dailyTaskStatus } from "../api.mjs"
 import { markReloginOn } from "../flags.mjs"
 import { QUOTA_PER_STONE } from "../context.mjs"
+import { hasNum } from "../num.mjs"
 import { usage as buildUsage, usageWindow } from "../quota.mjs"
 import { levelName } from "../activities.mjs"
 import { loadLevels } from "../catalog.mjs"
@@ -108,8 +109,8 @@ export function makeUsage(c, deps = {}) {
         const self = await readSelf(token, auth.uid, { signal })
         // 厂商没报 quota（null/缺字段/坏值）绝不填 0 当空号（skill §4 铁律②）：
         // 降级到网关计费；都没有就报未知，不构造 balance:0 窗口。
-        // ⚠ Number(null)===0、Number("")===0 会骗过 isFinite，必须显式排除 null/空串。
-        if (self && self.quota != null && self.quota !== "" && Number.isFinite(Number(self.quota))) {
+        // hasNum 统一排除 null/空串/布尔/空白/数组（Number 会把这些骗成 0，第七轮 P1）。
+        if (self && hasNum(self.quota)) {
           const stones = Number(self.quota) / QUOTA_PER_STONE
           const used = Number.isFinite(Number(self.used_quota)) ? Number(self.used_quota) / QUOTA_PER_STONE : 0
 

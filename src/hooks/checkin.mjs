@@ -155,12 +155,15 @@ export function taskFailWhy(r) {
   const t = r.tail ?? ""
   try {
     const j = JSON.parse(t)
-    const m = j?.message ?? j?.msg ?? (typeof j?.error === "string" ? j.error : j?.error?.message)
+    // 用 || 而非 ??：message:"" 不能遮蔽后面的 error 真因（第七轮 P2）。
+    const m = j?.message || j?.msg || (typeof j?.error === "string" ? j.error : j?.error?.message)
     if (m) return String(m).slice(0, 120)
   } catch {
     /* 截断的 JSON 走正则兜底 */
   }
-  const m = t.match(/"message"\s*:\s*"([^"]+)"/)
+  // 兜底扩到 msg/error（error 为对象时后面跟 { 不匹配，只救字符串 error）；不要求闭合引号，
+  // 截断的 JSON（tail 末 200 字符可能缺尾引号）也能取真因（[^"]+ 自身止于下一个引号）。
+  const m = t.match(/"(?:message|msg|error)"\s*:\s*"([^"]+)/)
   return m ? m[1].slice(0, 120) : "上游业务错误（HTTP 200 信封）"
 }
 

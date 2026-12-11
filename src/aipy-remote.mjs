@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto"
 import { buildMessages } from "./aipy-task-template.mjs"
 import { fetchOf } from "./api.mjs"
 import { classifyMessage } from "./status.mjs"
+import { hasNum } from "./num.mjs"
 
 export const REMOTE_TASK_BASE = "https://api.trustoken.cn/v1"
 /** 任务之间的最小间隔：过密会被结算漏掉（实测 40s 稳定，35s 留一点余量） */
@@ -80,23 +81,26 @@ export async function runRemoteTask({
   const text = await res.text()
   let ok = res.ok
   // new-api 栈对 stream 请求也可能回 200+JSON 错误信封（{code:500,...}）；只看 res.ok
-  // 会把失败当成功 → checkin attempted 虚增、本机回退永不触发（第四轮 P2）。JSON 才解信封。
-  if (ok && String(res.headers?.get?.("content-type") || "").includes("application/json")) {
+  // 会把失败当成功 → checkin attempted 虚增、本机回退永不触发（第四轮 P2）。
+  // 非 SSE 就尝试解信封（CT 只用来排除 event-stream；text/plain/缺 CT 的错误信封也要解，第七轮 P2）。
+  const ct = String(res.headers?.get?.("content-type") || "")
+  if (ok && !ct.includes("text/event-stream")) {
     try {
       const j = JSON.parse(text)
       const codeNum = j?.code != null ? Number(j.code) : null
-      const codeOk = codeNum === 0 || codeNum === 200
-      // 与 relay 同款判据（第六轮 P2 同步）：嵌套 error.code 成功码豁免 + 字符串 error 信封。
+      // 与 relay 同款判据（第六轮 P2 同步 + 第七轮 hasNum/空 error/空 choices 对齐）。
+      const codeOk = hasNum(j?.code) && (codeNum === 0 || codeNum === 200)
       const errObj = j?.error
       const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
-      const errIsSuccess = (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
+      const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
       const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
       const isErr =
         errIsStr ||
-        (errObj && typeof errObj === "object" && (errObj.message || errObj.code) && !errIsSuccess) ||
+        (errObj && typeof errObj === "object" && !errIsSuccess) ||
         j?.success === false ||
         (codeNum != null && !codeOk && !Array.isArray(j?.choices))
-      if (isErr) ok = false
+      const emptyChoices = Array.isArray(j?.choices) && j.choices.length === 0 && !j?.usage
+      if (isErr || emptyChoices) ok = false
     } catch {
       /* 非 JSON（真流式）按正常处理 */
     }

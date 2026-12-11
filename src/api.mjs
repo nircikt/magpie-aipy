@@ -10,6 +10,7 @@
 
 import { BASE, WEB, QUOTA_PER_CNY, QUOTA_PER_STONE } from "./context.mjs"
 import { AIPY_UA as UA } from "./ua.mjs"
+import { hasNum } from "./num.mjs"
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "", url = "" } = {}) {
@@ -317,9 +318,8 @@ export async function fetchBillingBalance(apiKey, opts = {}) {
     request(`${BASE}/dashboard/billing/subscription`, { headers, signal: opts.signal }),
     request(`${BASE}/dashboard/billing/usage`, { headers, signal: opts.signal }),
   ])
-  // ⚠ Number(null)===0、Number("")===0 会骗过 isFinite：hard_limit_usd:null 会算出
-  //   grantedQuota=0 → stones=-used 负余额。必须显式排除 null/空串，缺字段抛错走 kept。
-  const hasNum = (v) => v != null && v !== "" && Number.isFinite(Number(v))
+  // ⚠ Number(null/""/false/" "/[])===0 会骗过 isFinite：hard_limit_usd 坏值会算出
+  //   grantedQuota=0 → stones=-used 负余额。hasNum 统一排除（第七轮 P1），缺字段抛错走 kept。
   if (!hasNum(sub?.hard_limit_usd) || !hasNum(use?.total_usage)) {
     throw new ApiError("网关计费接口没有返回 hard_limit_usd / total_usage，无法换算灵石", {
       url: `${BASE}/dashboard/billing/subscription`,

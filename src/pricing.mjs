@@ -14,6 +14,8 @@
 // 2026-12-07 实测：`/api/status` 的 `quota_per_unit = 500000`（500,000 quota = 1 元），
 // 100 灵石 = 1 元 ⇒ 1 灵石 = 5,000 quota。
 
+import { hasNum } from "./num.mjs"
+
 /** 1 倍率 = 多少 quota / token（见文件头 ②） */
 export const QUOTA_PER_RATIO_TOKEN = 0.02
 
@@ -43,9 +45,7 @@ export function pricingIndex(list) {
     const price = num(raw.model_price)
     // 「免费」必须厂商两项都明确报了有限数字且都为 0；缺字段/null/坏值 ≠ 声明 0，
     // 否则新上架未标价模型会被误标免费（skill §5：free 只认厂商声明）。
-    // 空串/布尔/空白串会被 Number() 骗成 0（finite），必须显式排除（第六轮 P2，与 api hasNum 同款）。
-    const hasNum = (v) =>
-      v != null && v !== "" && typeof v !== "boolean" && String(v).trim() !== "" && Number.isFinite(Number(v))
+    // hasNum 统一排除 null/空串/布尔/空白/数组/对象（第七轮共享守卫，修第六轮数组残留）。
     const explicitlyPriced = hasNum(raw.model_ratio) && hasNum(raw.model_price)
     out.set(id, {
       id,

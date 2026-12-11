@@ -499,6 +499,63 @@ test("usage：quota:null / quota:\"\" → 降级网关计费，绝不 balance:0"
   }
 })
 
+// ── 第七轮 fresh-eyes 回归（坏值守卫同族补全）──────────────────────────────
+test("usage：quota 布尔/空白/数组/对象坏值 → 降级网关计费，绝不 balance:0（第七轮 P1）", async () => {
+  for (const q of [true, false, "   ", [0], {}]) {
+    const u = makeUsage(ctx, {
+      fetchSelf: async () => ({ quota: q, used_quota: 100 }),
+      fetchBilling: async () => ({ stones: 88.5, used: 10 }),
+      fetchCheckin: async () => null,
+      loadLevels: async () => [],
+    })
+    const r = await u(async () => ({ type: "oauth", accountToken: "tokQ", uid: "1", apiKey: "kQ" }))
+    assert.equal(r.windows[0].balance, 88.5, `quota=${JSON.stringify(q)} 应降级到 88.5`)
+  }
+})
+
+test("pricingIndex：单元素数组/对象坏值不判免费（第七轮 P2，hasNum 共享守卫）", () => {
+  const idx = pricingIndex([
+    { model_name: "arr", model_ratio: [0], model_price: [0] },
+    { model_name: "obj", model_ratio: {}, model_price: {} },
+    { model_name: "arr0", model_ratio: [0], model_price: 0 },
+    { model_name: "zero", model_ratio: 0, model_price: 0 },
+  ])
+  assert.equal(idx.get("arr").free, false)
+  assert.equal(idx.get("obj").free, false)
+  assert.equal(idx.get("arr0").free, false)
+  assert.equal(idx.get("zero").free, true)
+})
+
+test("normalizeUpstream：code 空串/布尔/数组不被当成功 0（第七轮 P2，错误信封归一）", async () => {
+  for (const code of ["", false, []]) {
+    const r = await normalizeUpstream(jsonRes(200, { code, message: "余额不足，请充值" }))
+    assert.equal(r.status, 402, `code=${JSON.stringify(code)} 应归一 402`)
+  }
+  const ok = await normalizeUpstream(jsonRes(200, { code: "0", message: "success", choices: [{ message: { content: "hi" } }] }))
+  assert.equal(ok.status, 200)
+})
+
+test("normalizeUpstream：空 error 对象/只有 type 的壳 → 502（第七轮 P2，不再 200 透传）", async () => {
+  assert.equal((await normalizeUpstream(jsonRes(200, { error: {} }))).status, 502)
+  assert.equal((await normalizeUpstream(jsonRes(200, { error: { type: "upstream_error" } }))).status, 502)
+  assert.equal((await normalizeUpstream(jsonRes(200, { error: { code: "0", message: "success" } }))).status, 200)
+})
+
+test("runRemoteTask：text/plain 错误信封 + 空 choices 判失败（第七轮 P2，与 relay 对齐）", async () => {
+  const tp = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => jsonRes(200, { error: { code: 500, message: "上游错误" } }, { "content-type": "text/plain" }) })
+  assert.equal(tp.ok, false)
+  const empty = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => jsonRes(200, { choices: [] }) })
+  assert.equal(empty.ok, false)
+  const sse = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n', { status: 200, headers: { "content-type": "text/event-stream" } }) })
+  assert.equal(sse.ok, true)
+})
+
+test("taskFailWhy：message:\"\" 不遮蔽 error 真因 + 截断 error 兜底（第七轮 P2）", () => {
+  assert.equal(taskFailWhy({ status: 200, tail: '{"message":"","error":"余额不足，请充值"}' }), "余额不足，请充值")
+  assert.equal(taskFailWhy({ status: 200, tail: '{"msg":"","error":{"message":"任务已完成"}}' }), "任务已完成")
+  assert.equal(taskFailWhy({ status: 200, tail: '{"error":"余额不足，请充' }), "余额不足，请充")
+})
+
 // ── 第四轮 P2：models 取消不毒化共享目录缓存（与 usage 对齐）──────────────────────
 test("makeModels：首次取消的 fallback 不落缓存，换活 signal 再调重新拉 live", async () => {
   let calls = 0
@@ -692,4 +749,15 @@ test("makeCheckin：②领奖失败 + 无任务 gap → outcome failed（第六�
   const r = await hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
   assert.equal(r.outcome, "failed", "领奖失败且无 gap 时必须 failed 让宿主当天重试，不能 done")
   assert.match(r.message, /领取失败/)
+})
+
+test("fetchBillingBalance：hard_limit_usd 空白/布尔/数组 → 抛 ApiError（第七轮 P1，不算负余额/凭空灵石）", async () => {
+  for (const v of ["   ", true, false, [0]]) {
+    configureFetch(async (url) => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(String(url).includes("subscription") ? { hard_limit_usd: v } : { total_usage: 100 }),
+    }))
+    await assert.rejects(() => fetchBillingBalance("k"), ApiError, `hard_limit_usd=${JSON.stringify(v)} 应抛错`)
+  }
 })
