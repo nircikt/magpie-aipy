@@ -1,3 +1,10 @@
+## 1.1.28
+
+- 修复「从备份恢复」对老导入号无物可找（r29 活体证据：~/.cache/magpie 无任何 aipy-auth-*.json，readNewestBackup()=null）：备份只在登录路径写，备份代码引入前导入的号从不补写，宿主抹库/换机后第四登录入口失效。签到钩子每日自愈备份——凭据齐全（uid+apiKey）即 backupAuth(uid, auth) 覆盖补写，不需重新登录。活体前后对照：before backup=false → makeCheckin 一次 → after backup=true uidMatch=true hasApiKey+accountToken=true。
+- backupAuth(uid, record, dir=backupDir()) 目录可注入：回环测试在临时目录验证掩码 uid sanitize（138****0000 → aipy-auth-138____0000.json）与最新备份胜出，不触碰真实 ~/.cache。
+- 活体钩子全签：refresh(auth) 自然调用 null（expires 2027-01-06 远未到领窗）✓ 强制触发探 /v1/models 200 → +30d ✓；models 24 条目、单价合并、giftFirst 3、vision 仅 qwen3.8-flash ✓；auth.action CLI y 确认 → done + open activity-center ✓。
+- 厂商行为记录：直连上游发未知模型 no-such-model-xyz 回 200 且 model=deepseek-flash——上游静默换型，status.mjs 翻译层只处理真错误响应，语义不变（目录过滤+能力声明仍是插件防线）。
+- 回归 186/186 + scripts/check.mjs 全绿；tests 无 .only/.skip/注释假绿。
 ## 1.1.27
 
 - 采纳厂商状态表三个新字段（2026-12-11 活体 JSON 证据）：①window_open 权威化——windowOpenNow(st) 厂商说开/关就采信，缺字段才退回北京时间 08:00–22:00 计算，厂商改窗口不再漂移；②registration_gate.locked 新号保护期——预检不发 POST，按 remaining_seconds 约重试（until=now+剩余秒）；③blacklist.frozen 黑名单冻结——签到结果与额度卡片如实报（含 freeze_until）。checkin 钩子 / usage 卡片 / daily 脚本三处同口径。

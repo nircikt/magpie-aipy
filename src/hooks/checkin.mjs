@@ -23,6 +23,7 @@ import { fileOf, readJson, writeJson, removeJson } from "../store.mjs"
 import { levelName, activitySummary } from "../activities.mjs"
 import { loadActivities } from "../catalog.mjs"
 import { hasNum } from "../num.mjs"
+import { backupAuth } from "./methods.mjs"
 
 const stones = (quota) => Number(quota || 0) / QUOTA_PER_STONE
 /** 可被取消信号提前唤醒的 sleep（取消不抛错，由调用方在循环边界查 signal.aborted 退出） */
@@ -224,6 +225,11 @@ export function makeCheckin(c) {
     const uid = auth.uid
     const apiKey = auth.key || auth.apiKey || auth.access
     if (!token) return { outcome: "inactive", message: "没有账号 token，请重新登录" }
+
+    // 自愈备份（r29）：备份只在登录路径写——备份代码引入前导入的老号永远没有备份，
+    // 「从备份恢复」对它们无物可找。签到每天必跑，凭据齐全就补写一份（覆盖旧备份保持新鲜），
+    // 宿主抹库/换机后一键找回不再要求先重新登录。写失败不影响签到（backupAuth 内部吞错）。
+    if (uid && apiKey) backupAuth(uid, auth)
 
     const parts = []
     let credit = 0

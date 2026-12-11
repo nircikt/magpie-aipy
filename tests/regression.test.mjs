@@ -1975,3 +1975,30 @@ test("checkin/usage/daily：blacklist 与 registration_gate 接线完整", async
   assert.match(daily, /windowOpenNow\(st\)/, "daily 窗口同口径")
   assert.match(daily, /st\?\.registration_gate\?\.locked/, "daily 保护期同口径")
 })
+
+// ── 第二十九轮：自愈备份（老导入号无备份，「从备份恢复」无物可找） ────────
+test("backupAuth/readNewestBackup：临时目录回环——掩码 uid 落盘、最新备份胜出", async () => {
+  const { backupAuth, readNewestBackup } = await import("../src/hooks/methods.mjs")
+  const { mkdtempSync, rmSync, readdirSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "aipy-bk-"))
+  try {
+    backupAuth("138****0000", { apiKey: "k1", uid: "138****0000", username: "old" }, dir)
+    await new Promise((r) => setTimeout(r, 20)) // 同毫秒 backedUpAt 打平时字典序首个胜出——真实备份相隔天级，测试需真实时差
+    backupAuth("195965", { apiKey: "k2", uid: "195965", username: "new" }, dir)
+    const files = readdirSync(dir)
+    assert.ok(files.some((f) => f === "aipy-auth-138____0000.json"), "掩码 * 必须 sanitize 成 _（Windows 非法字符）")
+    assert.ok(files.some((f) => f === "aipy-auth-195965.json"))
+    const best = readNewestBackup(dir)
+    assert.equal(best.uid, "195965", "backedUpAt 最新的胜出")
+    assert.equal(best.apiKey, "k2")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+test("checkin 钩子：每日自愈备份接线（老导入号不需重新登录即有备份）", async () => {
+  const src = readFileSync(new URL("../src/hooks/checkin.mjs", import.meta.url), "utf8")
+  assert.match(src, /import \{ backupAuth \} from "\.\/methods\.mjs"/)
+  assert.match(src, /if \(uid && apiKey\) backupAuth\(uid, auth\)/, "凭据齐全才补写")
+})
