@@ -106,7 +106,16 @@ export async function settleDailyTasks({
     if (signal?.aborted) return { done: false, tasks, claimed, aborted: true, failed: failedList(tasks, failMsg) }
     for (const t of tasks) {
       if (t.status !== "claimable") continue
-      const r = await claim(t.task_type)
+      let r
+      try {
+        r = await claim(t.task_type)
+      } catch (e) {
+        // claim 抛错（网络/HTTP）不能炸掉整个 settle：本轮已领到的奖励会丢上报（第五轮 P2）。
+        // 用户取消则上抛；其余记下原因继续下一个任务，保持 claimable 下轮重试。
+        if (signal?.aborted) throw e
+        failMsg.set(t.task_type, String(e?.message ?? "领取请求异常").slice(0, 120))
+        continue
+      }
       if (r?.success) {
         claimed.push({ title: t.title, reward: Number(r?.data?.reward || 0) })
         // 本地同步，避免同一轮里重复 claim
@@ -137,6 +146,22 @@ function failedList(tasks, failMsg) {
     title: tasks.find((t) => t.task_type === type)?.title ?? type,
     message,
   }))
+}
+
+/** 补任务失败原因：HTTP 非 200 报状态码；200 但 ok:false 是业务错误信封，取真实 message
+ *  （否则用户看到「HTTP 200 却失败」一头雾水，第五轮 P2）。tail 是末 200 字符，可能截断。 */
+export function taskFailWhy(r) {
+  if (r.status !== 200) return `HTTP ${r.status}`
+  const t = r.tail ?? ""
+  try {
+    const j = JSON.parse(t)
+    const m = j?.message ?? j?.msg ?? j?.error?.message
+    if (m) return String(m).slice(0, 120)
+  } catch {
+    /* 截断的 JSON 走正则兜底 */
+  }
+  const m = t.match(/"message"\s*:\s*"([^"]+)"/)
+  return m ? m[1].slice(0, 120) : "上游业务错误（HTTP 200 信封）"
 }
 
 /** 下一个北京时间 08:00 的 epoch ms（签到窗口开门 / captcha 次日重试的 until） */
@@ -274,7 +299,7 @@ export function makeCheckin(c) {
               try {
                 const r = await runRemoteTask({ apiKey, model: CHEAPEST_MODEL, signal })
                 if (!r.ok) {
-                  parts.push(`补任务第 ${i + 1} 次请求失败（HTTP ${r.status}）`)
+                  parts.push(`补任务第 ${i + 1} 次请求失败（${taskFailWhy(r)}）`)
                   break
                 }
                 attempted++

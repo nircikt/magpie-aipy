@@ -69,6 +69,7 @@ export function makeLoader(c, deps = {}) {
         }
         const res = await fetchWithTtfb()
         return normalizeUpstream(res, {
+          signal: init?.signal,
           // 重问也必须过同款 TTFB + 归一（不带 resend 防递归）：否则 resend 的
           // 200 错误信封被当成功、403 额度被丢回原始 400、挂死无超时（第三轮 P1）。
           resend: replayableBody(init)

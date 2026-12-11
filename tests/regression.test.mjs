@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { classifyRefusal, classifyMessage, readBodyText, bodyTimeoutResponse } from "../src/status.mjs"
+import { classifyRefusal, classifyMessage, readBodyText, bodyTimeoutResponse, rewriteRefusal } from "../src/status.mjs"
 import { normalizeUpstream, wrapSseWatchdog } from "../src/relay.mjs"
 import { pricingIndex } from "../src/pricing.mjs"
 import { makeUsage } from "../src/hooks/usage.mjs"
@@ -21,7 +21,7 @@ import { makeLoader } from "../src/hooks/loader.mjs"
 import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
 import { writeJson, readJson } from "../src/store.mjs"
-import { nextBeijing8, settleDailyTasks } from "../src/hooks/checkin.mjs"
+import { nextBeijing8, settleDailyTasks, taskFailWhy } from "../src/hooks/checkin.mjs"
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance } from "../src/api.mjs"
@@ -411,6 +411,61 @@ test("ensureAipyTasks：信号已取消 → created 0 / 已取消，不发任何
   const r = await ensureAipyTasks({ n: 5, signal: ctl.signal })
   assert.equal(r.created, 0)
   assert.match(r.reason, /取消/)
+})
+
+// ── 第五轮 P2：claim 抛错不炸整单，已领奖励保留 ─────────────────────────────────
+test("settleDailyTasks：claim 抛错（非 success:false）保留已领 + 记下失败任务", async () => {
+  const r = await settleDailyTasks({
+    status: async () => [
+      { task_type: "a", title: "A", status: "claimable", progress: 1, target: 1 },
+      { task_type: "b", title: "B", status: "claimable", progress: 1, target: 1 },
+    ],
+    claim: async (type) => {
+      if (type === "a") return { success: true, data: { reward: 500000 } }
+      throw new Error("network reset")
+    },
+    maxWaitMs: 0,
+    sleepFn: async () => {},
+  })
+  assert.equal(r.done, false)
+  assert.equal(r.claimed.length, 1)
+  assert.equal(r.claimed[0].title, "A")
+  assert.equal(r.claimFailed, true)
+  assert.ok(r.failed.some((f) => f.title === "B"))
+})
+
+// ── 第五轮 P2：补任务 200 信封失败取真实 message，不误导「HTTP 200 失败」──────────
+test("taskFailWhy：200 信封取 message；非 200 报状态码；截断 JSON 正则兜底", () => {
+  assert.equal(taskFailWhy({ status: 200, tail: '{"code":500,"message":"上游错误"}' }), "上游错误")
+  assert.equal(taskFailWhy({ status: 429, tail: "" }), "HTTP 429")
+  assert.match(taskFailWhy({ status: 200, tail: '..."message":"渠道忙"' }), /渠道忙/)
+  assert.ok(taskFailWhy({ status: 200, tail: "garbage" }))
+})
+
+// ── 第五轮 P2：SSE 看门狗透传也删压缩头（与 normalize200Json 一致）────────────────
+test("wrapSseWatchdog：SSE 透传删 content-encoding/length，保留 content-type", async () => {
+  const body = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"x"}}]}\n\n'))
+      c.close()
+    },
+  })
+  const res = new Response(body, { status: 200, headers: { "content-type": "text/event-stream", "content-encoding": "gzip", "content-length": "99" } })
+  const out = await normalizeUpstream(res)
+  assert.equal(out.headers.get("content-encoding"), null)
+  assert.equal(out.headers.get("content-length"), null)
+  assert.equal(out.headers.get("content-type"), "text/event-stream")
+})
+
+// ── 第五轮 P2：resend 期间用户取消上抛 AbortError，不吞回 4xx ────────────────────
+test("rewriteRefusal：resend 抛 AbortError → 上抛（宿主感知 499）", async () => {
+  const res = jsonRes(400, { error: { message: "bad response status code 400" } })
+  const abortErr = new Error("aborted")
+  abortErr.name = "AbortError"
+  await assert.rejects(
+    () => rewriteRefusal(res, { resend: async () => { throw abortErr } }),
+    (e) => e.name === "AbortError",
+  )
 })
 
 // ── 第四轮 P0：readBodyText clone 超时不死锁（tee 单分支 cancel 会永久 await）──────

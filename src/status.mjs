@@ -310,8 +310,11 @@ export async function rewriteRefusal(res, opts = {}) {
     let again = null
     try {
       again = await opts.resend()
-    } catch {
-      again = null // 重问自己失败（abort / 网络）就当没问过，按下面的判据走
+    } catch (e) {
+      // 用户取消（AbortError）上抛，让宿主按 499 感知取消，别吞回 4xx 当失败（第五轮 P2）；
+      // 其余重问失败（网络）就当没问过，按下面的判据走。
+      if (e?.name === "AbortError" || opts.signal?.aborted) throw e
+      again = null
     }
     if (again) {
       // 重问结果为准（已在 loader 过同款 TTFB + normalizeUpstream）：成功就用；失败也用

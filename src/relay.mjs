@@ -106,7 +106,12 @@ export function wrapSseWatchdog(res, idleMs = IDLE_MS) {
       }
     },
   })
-  return new Response(stream, { status: res.status, statusText: res.statusText, headers: new Headers(res.headers) })
+  // undici 已解压正文，content-encoding/content-length 不再成立：与 normalize200Json 同款删，
+  // 否则上游一旦 gzip SSE，转发头与已解压正文不符，宿主二次解压炸（第五轮 P2 防御）。
+  const sh = new Headers(res.headers)
+  sh.delete("content-length")
+  sh.delete("content-encoding")
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers: sh })
 }
 
 /** 200 非 SSE：读全文判空 / 判错误信封；正常完成体原样交回。 */
