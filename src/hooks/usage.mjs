@@ -50,7 +50,7 @@ function walletWindow({ stones, used, sourceNote = "", extra = "" }) {
     name: "灵石",
     balance: stones,
     unit: "灵石",
-    display: `${stones.toFixed(2)} 灵石（累计消耗 ${used.toFixed(2)}）${sourceNote}${extra}`,
+    display: `${stones.toFixed(2)} 灵石（累计消耗 ${Number.isFinite(used) ? used.toFixed(2) : "未知"}）${sourceNote}${extra}`,
   })
 }
 
@@ -112,7 +112,9 @@ export function makeUsage(c, deps = {}) {
         // hasNum 统一排除 null/空串/布尔/空白/数组（Number 会把这些骗成 0，第七轮 P1）。
         if (self && hasNum(self.quota)) {
           const stones = Number(self.quota) / QUOTA_PER_STONE
-          const used = Number.isFinite(Number(self.used_quota)) ? Number(self.used_quota) / QUOTA_PER_STONE : 0
+          // used_quota 同样过 hasNum：null/空串/布尔/数组被 Number 骗成 0，把「未知」说成「零消耗」
+          // （第十轮 P2，第七轮 hasNum 只守了 quota）。坏值 → null，文案显示「未知」。
+          const used = hasNum(self.used_quota) ? Number(self.used_quota) / QUOTA_PER_STONE : null
 
           // 签到 / 任务 / 等级是「锦上添花」：任何一步失败都不影响余额这条主线
           let badge = ""

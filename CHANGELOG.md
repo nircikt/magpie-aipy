@@ -2,6 +2,24 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.9 — 2026-12-11
+
+第十轮 fresh-eyes 复审：第九轮新代码零回归，再补 1 个 P1 + 4 个 P2（结算窗口接线/状态轮询容错/缓存读侧/坏值/流泄漏）：
+
+- **结算中窗口接线到 outcome**（头号）：第九轮只在 settle 内部加了「满进度未结算」闸，但 ③ 入口仍以
+  taskGaps 为门槛——满进度无缺口时整块跳过 settle → outcome done；settle 返回 done:false 但 failed 为空时
+  也不置 checkinFailed → 同样 done。宿主当天不再重试，晚到奖励孤儿化。现在 ③ 入口加 hasSettling 判定
+  （无缺口也进 settle 等领奖，need=0 不补任务），settle 未完成且未领到一律置 checkinFailed。
+- **settle 轮询 status 抛错保住已领奖励**：claim 成功后下一轮 status() 网络抛错原来整个 settle reject、
+  claimed 随异常丢失（第五轮 claim-throw 同族漏网）。现在有已领时带 claimed 返回，不丢 credit 上报。
+- **loadLevels 读侧守空表**：fresh 分支与 catch 分支也加 list.length 守卫，旧版本写入的空缓存不再返回 []
+  （等级徽标消失），回退默认 0/50/300。
+- **used_quota 坏值不谎报 0**：过 hasNum（第七轮只守了 quota），null/空串/布尔/数组 → 文案「累计消耗 未知」。
+- **TTFB 超时晚到 Response body 主动 cancel**：注入 fetch 吞 signal 且超时后 resolve 时，晚到 body 既不消费
+  也不取消会泄漏流/连接；超时已 abort 时主动 cancel。
+
+回归测试 110 → 116 全绿，契约自检全部通过。
+
 ## 1.1.8 — 2026-12-11
 
 第九轮 fresh-eyes 复审：第八轮新代码零回归（ensureApiKey 14 例矩阵/取消链/mergeModels/resend 全复核），再补 4 个 P2：

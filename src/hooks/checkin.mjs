@@ -78,6 +78,14 @@ export function taskGaps(tasks) {
   )
 }
 
+/** 进度满但 status 未到 claimed/claimable ＝ 服务端异步结算中（进度与状态是两次更新，间隔 12–20s）。
+ *  与 settle 内部 settling 闸同判据；③ 入口也用它，确保「进得了 settle」（第十轮 P1）。 */
+export function hasSettling(tasks) {
+  return (tasks ?? []).some(
+    (t) => Number(t.target) > 0 && Number(t.progress) >= Number(t.target) && t.status !== "claimed" && t.status !== "claimable",
+  )
+}
+
 /**
  * 等每日任务结算并逐项领奖（0.4.1）。
  *
@@ -132,16 +140,22 @@ export async function settleDailyTasks({
     const pendingClaim = tasks.some((t) => t.status === "claimable")
     // 进度满但 status 还没到 claimed/claimable ＝ 服务端结算中（进度与状态是两次更新，间隔 12–20s）。
     // 此时不能判 done：否则宿主当天不再重试，claimable 出来后无人领，零点重置即丢奖励（第九轮 P2）。
-    const settling = tasks.some(
-      (t) => Number(t.target) > 0 && Number(t.progress) >= Number(t.target) && t.status !== "claimed" && t.status !== "claimable",
-    )
+    const settling = hasSettling(tasks)
     if (taskGaps(tasks).length === 0 && !pendingClaim && !settling) return { done: true, tasks, claimed, failed: [] }
     if (Date.now() - started >= maxWaitMs) {
       return { done: false, tasks, claimed, claimFailed: failMsg.size > 0, failed: failedList(tasks, failMsg) }
     }
     await sleepFn(intervalMs)
     if (signal?.aborted) return { done: false, tasks, claimed, aborted: true, failed: failedList(tasks, failMsg) }
-    tasks = await status()
+    try {
+      tasks = await status()
+    } catch (e) {
+      if (signal?.aborted) throw e
+      // 轮询读状态失败：已领到的奖励不能随异常丢失（第十轮 P2，第五轮 claim-throw 同族漏网）。
+      // 有已领 → 带着 claimed 返回让宿主上报 credit；什么都没领 → 上抛交 makeCheckin 分类。
+      if (claimed.length) return { done: false, tasks, claimed, failed: failedList(tasks, failMsg) }
+      throw e
+    }
   }
 }
 
@@ -290,8 +304,11 @@ export function makeCheckin(c) {
       // 100% 重放可完成 daily_ai_1 / daily_ai_5 并领奖（实测 189 号 0/5 → 5/5 claimed）。
       // ⇒ 不再依赖 AiPy 客户端；本机 createTask 仅作无 apiKey / 纯 API 全失败时的回退。
       tasks = await dailyTaskStatus(token, uid, { signal })
-      if (taskGaps(tasks).length) {
-        const need = Math.max(...taskGaps(tasks).map((t) => Number(t.target) - Number(t.progress)))
+      const gaps = taskGaps(tasks)
+      // 进度满但未结算也要进 settle 等领奖：否则整块跳过 → outcome done → 晚到奖励孤儿化
+      // （第十轮 P1：第九轮只在 settle 内部加闸，没接住「进不了 settle」这条路）。
+      if (gaps.length || hasSettling(tasks)) {
+        const need = gaps.length ? Math.max(...gaps.map((t) => Number(t.target) - Number(t.progress))) : 0
         // 状态文件按 provider + uid 隔离；uid 缺失时不落盘（避免多账号共享 stalled 标记）
         const stateFile = uid ? fileOf("aipy-daily", { siteId: c.PROVIDER, account: uid }) : null
         const today = beijingDay()
@@ -299,6 +316,8 @@ export function makeCheckin(c) {
         const stalledToday = state?.day === today && state?.stalled === true
         let attempted = 0
 
+        // need=0（仅结算中、无缺口）时不补任务，直接进 settle 等领奖。
+        if (need > 0) {
         if (stalledToday) {
           // 今天补过、服务端一直没认：不再重复发任务（防空转），但本轮仍然等它晚到账并领奖
           parts.push("今日已补过任务、服务端尚未结算：本轮不再重复补，继续等待并领取")
@@ -368,6 +387,7 @@ export function makeCheckin(c) {
             }
           }
         }
+        }
 
         // ── 等结算 + 逐项领奖（0.4.1）────────────────────────────────
         // 任务完成是异步结算的：实测 12–20 秒常见，慢的会更久。这里按结算节奏轮询，
@@ -391,6 +411,9 @@ export function makeCheckin(c) {
           // 不再静默走 done 让奖励过期（第四轮 P2）。
           if (!claimed) checkinFailed = true
         }
+        // settle 没完成（结算中/超时）且什么都没领到 → 报 failed 让宿主当天重试，
+        // 不能静默 done 让晚到奖励孤儿化（第十轮 P1：failed 为空的 done:false 也曾漏网）。
+        if (!settle.done && !settle.aborted && !claimed) checkinFailed = true
         parts.push(`每日任务进度 ${settle.tasks.map((t) => `${t.progress}/${t.target}`).join("、")}`)
 
         if (stateFile) {

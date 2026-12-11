@@ -23,7 +23,7 @@ import { makeLoader } from "../src/hooks/loader.mjs"
 import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
 import { writeJson, readJson, fileOf } from "../src/store.mjs"
-import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin } from "../src/hooks/checkin.mjs"
+import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin, hasSettling } from "../src/hooks/checkin.mjs"
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureApiKey } from "../src/api.mjs"
@@ -992,4 +992,105 @@ test("浏览器登录：rollInvite 期间取消 → 不写分组台账、不写�
   } finally {
     process.env.USERPROFILE = oldProfile
   }
+})
+
+// ── 第十轮（1.1.9）──────────────────────────────────────────────────────
+
+test("hasSettling：满进度未结算判据（第十轮 P1 入口接线）", () => {
+  assert.equal(hasSettling([{ status: "in_progress", progress: 1, target: 1 }]), true)
+  assert.equal(hasSettling([{ status: "locked", progress: 5, target: 5 }]), true)
+  assert.equal(hasSettling([{ status: "claimed", progress: 1, target: 1 }]), false)
+  assert.equal(hasSettling([{ status: "claimable", progress: 1, target: 1 }]), false)
+  assert.equal(hasSettling([{ status: "in_progress", progress: 0, target: 1 }]), false)
+  assert.equal(hasSettling([{ status: "in_progress", progress: 0, target: 0 }]), false, "target=0 不算结算中")
+  assert.equal(hasSettling([]), false)
+})
+
+test("makeCheckin：满进度未结算（无缺口无 claimable）→ 进 settle 等满报 failed，不孤儿化（第十轮 P1）", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  configureFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/api/user/checkin/status")) return jsonRes(200, { success: true, data: { checked_in_today: true, cycle_day: 5, user_level: 0 } })
+    if (u.includes("/api/user/daily_tasks/status")) return jsonRes(200, { success: true, data: { tasks: [{ task_type: "daily_ai_1", title: "T", status: "in_progress", progress: 1, target: 1 }] } })
+    if (u.includes("/api/user/self")) return jsonRes(200, { success: true, data: { id: 1, quota: 100 } })
+    return jsonRes(200, { success: true, data: {} })
+  })
+  const hook = makeCheckin({ PROVIDER: "aipy" })
+  const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
+  // 推进 mocked 时钟越过 settle 的 120s 上限；每步用真实 setImmediate 冲刷微任务（fetch 桩）
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setImmediate(r))
+    t.mock.timers.tick(12_000)
+  }
+  await new Promise((r) => setImmediate(r))
+  const r = await p
+  assert.equal(r.outcome, "failed", "结算中未领到必须 failed 让宿主当天重试，不能 done 让晚到奖励孤儿化")
+})
+
+test("settleDailyTasks：领奖后轮询 status 抛错 → 带着已领奖励返回，不丢上报（第十轮 P2）", async () => {
+  let calls = 0
+  const r = await settleDailyTasks({
+    status: async () => {
+      calls++
+      if (calls === 1) return [
+        { task_type: "t1", title: "T1", status: "claimable", progress: 1, target: 1 },
+        { task_type: "t2", title: "T2", status: "in_progress", progress: 0, target: 5 },
+      ]
+      throw new Error("net down")
+    },
+    claim: async () => ({ success: true, data: { reward: 500000 } }),
+    maxWaitMs: 5000, intervalMs: 1, sleepFn: async () => {},
+  })
+  assert.equal(r.done, false)
+  assert.equal(r.claimed.length, 1, "已领奖励不能随 status 异常丢失")
+  assert.equal(r.claimed[0].reward, 500000)
+})
+
+test("loadLevels：读侧空缓存（fresh/过期+异常）回退默认，不返回 []（第十轮 P2）", async () => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const f = fileOf("levels", { siteId: "aipy" })
+    mkdirSync(dirname(f), { recursive: true })
+    writeJson(f, { at: new Date().toISOString(), list: [] })
+    const out = await loadLevels({ loader: async () => { throw new Error("down") } })
+    assert.equal(out.length, 3, "fresh 空缓存不返回 []，回退默认 0/50/300")
+    writeJson(f, { at: "2000-01-01T00:00:00.000Z", list: [] })
+    const out2 = await loadLevels({ loader: async () => { throw new Error("down") } })
+    assert.equal(out2.length, 3, "过期空缓存 + 异常也回退默认")
+  } finally {
+    process.env.USERPROFILE = oldProfile
+  }
+})
+
+test("usage：used_quota 坏值（null）→ 累计消耗显示未知，不谎报 0（第十轮 P2）", async () => {
+  const u = makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 1_000_000, used_quota: null }),
+    fetchCheckin: async () => null,
+    loadLevels: async () => [],
+  })
+  const r = await u(async () => ({ type: "oauth", accountToken: "tok", uid: "1", apiKey: "k" }))
+  assert.match(r.windows[0].display, /累计消耗 未知/)
+  const u2 = makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 1_000_000, used_quota: 0 }),
+    fetchCheckin: async () => null,
+    loadLevels: async () => [],
+  })
+  const r2 = await u2(async () => ({ type: "oauth", accountToken: "tok", uid: "1", apiKey: "k" }))
+  assert.match(r2.windows[0].display, /累计消耗 0\.00/, "真 0 仍显示 0.00")
+})
+
+test("makeLoader：TTFB 超时后晚到的 Response body 被 cancel（第十轮 P2，防流/连接泄漏）", async () => {
+  let cancelled = 0
+  let resolveLate
+  const late = new Promise((r) => { resolveLate = r })
+  const loader = makeLoader(ctx, { ttfbMs: 20, fetchImpl: () => late })
+  const l = await loader(async () => ({ key: "k" }))
+  const res = await l.fetch("http://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 504)
+  const stream = new ReadableStream({ cancel() { cancelled++ } })
+  resolveLate(new Response(stream, { status: 200 })) // 注入 fetch 吞 signal，超时后才 resolve
+  await new Promise((r) => setTimeout(r, 40))
+  assert.ok(cancelled >= 1, "晚到 body 必须被 cancel，否则流/连接泄漏")
 })

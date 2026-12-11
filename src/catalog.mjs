@@ -107,7 +107,8 @@ export async function loadLevels(opts = {}) {
   const { loader = fetchLevelBenefits } = opts
   const cached = readJson(LEVEL_FILE(), null)
   const fresh = cached && Date.now() - Date.parse(cached.at || 0) < LEVEL_TTL_MS
-  if (fresh && Array.isArray(cached.list)) return cached.list
+  // 读侧也守空表：旧版本写入的空缓存不能直接返回 []（等级徽标消失），回退默认（第十轮 P2）。
+  if (fresh && Array.isArray(cached.list) && cached.list.length) return cached.list
   try {
     const list = levelThresholds(await loader())
     // 成功空表（功能关闭/异常态）不写缓存：否则 6h TTL 内上游恢复也仍返空，
@@ -118,6 +119,6 @@ export async function loadLevels(opts = {}) {
     writeJson(LEVEL_FILE(), { at: new Date().toISOString(), list })
     return list
   } catch {
-    return Array.isArray(cached?.list) ? cached.list : levelThresholds(DEFAULT_LEVELS)
+    return Array.isArray(cached?.list) && cached.list.length ? cached.list : levelThresholds(DEFAULT_LEVELS)
   }
 }
