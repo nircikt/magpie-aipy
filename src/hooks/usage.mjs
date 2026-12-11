@@ -157,6 +157,8 @@ export function makeUsage(c, deps = {}) {
               })
               if (st.frozen) extra = " · 签到奖励已冻结（完成 AI 任务解锁）"
               if (st.need_captcha_today) extra += " · 今日签到需图形验证，请在网页签到"
+              if (st.blacklist?.frozen) extra += " · 账号黑名单冻结，奖励不可领"
+              if (st.registration_gate?.locked) extra += " · 新号保护期，暂不能签到"
               const gate = st.task_gate
               if (gate?.required && !gate.passed) extra += ` · 任务门槛 ${gate.done}/${gate.need}`
               if (levels.length > 1 && hasNum(st.user_level)) extra += ` · 等级 ${levelName(st.user_level)}`

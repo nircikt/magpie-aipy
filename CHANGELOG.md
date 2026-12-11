@@ -1,3 +1,11 @@
+## 1.1.27
+
+- 采纳厂商状态表三个新字段（2026-12-11 活体 JSON 证据）：①window_open 权威化——windowOpenNow(st) 厂商说开/关就采信，缺字段才退回北京时间 08:00–22:00 计算，厂商改窗口不再漂移；②registration_gate.locked 新号保护期——预检不发 POST，按 remaining_seconds 约重试（until=now+剩余秒）；③blacklist.frozen 黑名单冻结——签到结果与额度卡片如实报（含 freeze_until）。checkin 钩子 / usage 卡片 / daily 脚本三处同口径。
+- 活体网关五探针（真 aipy 模型 aipy/deepseek-flash / aipy/qwen3.8-flash）：非流 OK usage=63 ✓ tool_calls get_weather({city:Beijing}) finish=tool_calls ✓ 流式 stop+usage ✓ 视觉 32×32 PNG → Red ✓ 目录 8 个 aipy 模型 ✓。
+- 验证方法修正：此前网关活体用的 aipy/deepseek-v3.2 不在 aipy 目录（上游 /v1/models 无此 id），实际命中的是宿主跨供应商兜底——并非 aipy 插件路径。本轮起活体一律用目录内真实模型。
+- 澄清两条非插件问题：raw 网关透传不拦图片是宿主 OpenAI 兼容面行为（插件 image:false 声明正确，agent 层执行）；1×1 测试图被拒是厂商最小尺寸限制（32×32 正常）。
+- 未读测试文件（activities/pricing/models/semantics 全文）审计良构，无 .only/.skip 假绿。
+- 回归 184/184 + scripts/check.mjs 全绿。
 ## 1.1.26
 
 - 适配站点实名认证新规（2026-12-11 活体实测）：未绑定手机号的账号签到/领奖全被拒（「根据相关实名认证规则，请先绑定手机号…」），状态表新增 phone_bound 字段。旧代码把它当瞬时失败——签到钩子全天重试空发 POST、补任务白烧 token、settle 空等 2 分钟、卡片谎报「N 个任务奖励可领」。

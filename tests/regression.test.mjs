@@ -1938,7 +1938,7 @@ test("checkin 钩子：实名门槛接线完整（状态预检 / POST 兜底 / �
   assert.match(src, /if \(phoneBind\) break/, "门槛确认后停止剩余领取")
   assert.match(src, /\(gaps\.length \|\| hasSettling\(tasks\)\) && !phoneBind/, "门槛下跳过补任务与 settle")
   assert.match(src, /phoneBind \? "ineligible"/, "outcome 矩阵：账号状态门槛 → ineligible")
-  assert.match(src, /captcha \|\| phoneBind \|\| !windowOpen \? nextBeijing8\(\)/, "until 次日再试")
+  assert.match(src, /captcha \|\| phoneBind \? nextBeijing8\(\) : !windowOpen \? \(gateUntil \|\| nextBeijing8\(\)\)/, "until 次日再试（保护期按剩余秒数）")
   const daily = readFileSync(new URL("../scripts/daily.mjs", import.meta.url), "utf8")
   assert.match(daily, /st\?\.phone_bound === false/, "daily 脚本同口径预检")
   assert.match(daily, /isPhoneBindGate\(r\?\.message\)/, "daily 领取失败同口径分类")
@@ -1950,4 +1950,28 @@ test("文档死链清除：仓库不再引用不存在的 docs/internals.md；NO
   }
   const notice = readFileSync(new URL("../NOTICE.md", import.meta.url), "utf8")
   assert.ok(notice.includes("恒定四条入口集合"), "NOTICE 与四种登录同步")
+})
+
+// ── 第二十八轮：厂商状态表新字段采纳（window_open / blacklist / registration_gate） ──
+test("windowOpenNow：厂商 window_open 权威，缺字段退回北京时间计算", async () => {
+  const { windowOpenNow } = await import("../src/hooks/checkin.mjs")
+  assert.equal(windowOpenNow({ window_open: true }, 3), true, "厂商说开就开（凌晨也算开）")
+  assert.equal(windowOpenNow({ window_open: false }, 12), false, "厂商说关就关（正午也算关）")
+  assert.equal(windowOpenNow({}, 12), true, "缺字段：窗口内")
+  assert.equal(windowOpenNow({}, 3), false, "缺字段：窗口外")
+  assert.equal(windowOpenNow(null, 21), true)
+  assert.equal(windowOpenNow({ window_open: "yes" }, 3), false, "非布尔不采信，退回计算")
+})
+test("checkin/usage/daily：blacklist 与 registration_gate 接线完整", async () => {
+  const src = readFileSync(new URL("../src/hooks/checkin.mjs", import.meta.url), "utf8")
+  assert.match(src, /st\?\.registration_gate\?\.locked/, "保护期预检")
+  assert.match(src, /gateUntil = secs > 0 \? Date\.now\(\) \+ secs \* 1000 : nextBeijing8\(\)/, "保护期按剩余秒数约重试")
+  assert.match(src, /st\?\.blacklist\?\.frozen/, "黑名单如实报")
+  assert.match(src, /windowOpenNow\(st\)/, "窗口判定走权威函数")
+  const usage = readFileSync(new URL("../src/hooks/usage.mjs", import.meta.url), "utf8")
+  assert.match(usage, /st\.blacklist\?\.frozen/, "卡片报黑名单")
+  assert.match(usage, /st\.registration_gate\?\.locked/, "卡片报保护期")
+  const daily = readFileSync(new URL("../scripts/daily.mjs", import.meta.url), "utf8")
+  assert.match(daily, /windowOpenNow\(st\)/, "daily 窗口同口径")
+  assert.match(daily, /st\?\.registration_gate\?\.locked/, "daily 保护期同口径")
 })

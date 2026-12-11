@@ -13,8 +13,8 @@
 //   验证码只在网页可解，活动要提交内容 —— 它们该由你本人做。
 
 import { checkinStatus, doCheckin, dailyTaskStatus, claimDailyTask, fetchSelf } from "../src/api.mjs"
-import { isPhoneBindGate } from "../src/hooks/checkin.mjs"
-import { QUOTA_PER_STONE, CHECKIN_WINDOW, PROVIDER_NAME } from "../src/context.mjs"
+import { isPhoneBindGate, windowOpenNow } from "../src/hooks/checkin.mjs"
+import { QUOTA_PER_STONE, PROVIDER_NAME } from "../src/context.mjs"
 import { readTrustokenToken } from "../src/aipy-local.mjs"
 import { loadActivities, loadLevels } from "../src/catalog.mjs"
 import { activitySummary, levelText, levelName } from "../src/activities.mjs"
@@ -82,11 +82,11 @@ async function main() {
   } else if (st?.phone_bound === false) {
     // 实名认证新规（2026-12-11 实测）：没绑手机号的号签到/领奖全被拒，如实报门槛，不发注定被拒的 POST
     console.log("签到：需先绑定手机号（站点实名认证新规）—— 请到 trustoken.cn 控制台或 AiPy 客户端绑定后再领")
+  } else if (st?.registration_gate?.locked) {
+    console.log(`签到：新号注册保护期（约剩 ${Math.max(1, Math.ceil(Number(st.registration_gate.remaining_seconds || 0) / 60))} 分钟），暂不能签到`)
   } else {
-    const hour = beijingHour()
-    const open = hour >= CHECKIN_WINDOW.startHour && hour < CHECKIN_WINDOW.endHour
-    if (!open) {
-      console.log(`签到：不在窗口内（北京时间 08:00–22:00，现在 ${hour} 点）`)
+    if (!windowOpenNow(st)) {
+      console.log(`签到：不在窗口内（北京时间 08:00–22:00，现在 ${beijingHour()} 点）`)
     } else if (dry) {
       console.log("签到：--dry-run，跳过")
     } else {

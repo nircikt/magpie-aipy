@@ -187,6 +187,14 @@ export function taskFailWhy(r) {
   return m ? m[1].slice(0, 120) : "上游业务错误（HTTP 200 信封）"
 }
 
+/** 签到窗口开没开：厂商状态表 window_open 是权威（2026-12-11 实测新增字段），
+ *  缺字段（旧响应）才退回北京时间 08:00–22:00 计算。厂商改窗口时不再漂移。 */
+export function windowOpenNow(st, hour = beijingHour()) {
+  if (st?.window_open === true) return true
+  if (st?.window_open === false) return false
+  return hour >= CHECKIN_WINDOW.startHour && hour < CHECKIN_WINDOW.endHour
+}
+
 /** 站点实名认证门槛（2026-12-11 实测）：签到/领奖被拒原话
  *  「根据相关实名认证规则，请先绑定手机号，绑定手机号后才可领取奖励」。
  *  这是账号状态门槛而非瞬时失败：当天重试不会好，报 ineligible + 次日再试，不空转 POST。 */
@@ -224,6 +232,7 @@ export function makeCheckin(c) {
     let captcha = false
     let phoneBind = false
     let checkinFailed = false
+    let gateUntil = 0
 
     try {
       // ── ① 签到 ───────────────────────────────────────────────────
@@ -254,12 +263,17 @@ export function makeCheckin(c) {
         // 状态表已直说没绑手机号，不必再发注定被拒的 POST；如实报门槛，次日再试。
         phoneBind = true
         parts.push("签到与任务奖励需先绑定手机号（站点实名认证新规）：请到 trustoken.cn 控制台或 AiPy 客户端绑定后再领；插件不代办实名")
+      } else if (st?.registration_gate?.locked) {
+        // 新号注册保护期（2026-12-11 实测新增字段）：期内签到不可用，按剩余秒数约重试
+        windowOpen = false
+        const secs = Number(st.registration_gate.remaining_seconds || 0)
+        gateUntil = secs > 0 ? Date.now() + secs * 1000 : nextBeijing8()
+        parts.push(`新号注册保护期（约剩 ${Math.max(1, Math.ceil(secs / 60))} 分钟），暂不能签到`)
       } else {
-        const hour = beijingHour()
-        if (hour < CHECKIN_WINDOW.startHour || hour >= CHECKIN_WINDOW.endHour) {
+        if (!windowOpenNow(st)) {
           // 窗口外仍然去领任务奖励；签到本身留给 magpie 当天重试
           windowOpen = false
-          parts.push(`未到签到窗口（每日 08:00–22:00 北京时间，现在 ${hour} 点）`)
+          parts.push(`未到签到窗口（每日 08:00–22:00 北京时间，现在 ${beijingHour()} 点）`)
         } else {
           const r = await doCheckin(token, uid, { signal })
           if (r?.success) {
@@ -289,6 +303,11 @@ export function makeCheckin(c) {
             parts.push(`签到未成功：${r?.message || "未知原因"}`)
           }
         }
+      }
+
+      if (st?.blacklist?.frozen) {
+        // 黑名单冻结（2026-12-11 实测新增字段）：如实报，不假装正常
+        parts.push(`账号已被站点黑名单冻结${st.blacklist.freeze_until ? `（至 ${st.blacklist.freeze_until}）` : ""}，签到奖励不可领`)
       }
 
       if (gate?.required && gate.passed === false) {
@@ -491,7 +510,7 @@ export function makeCheckin(c) {
         : checkinFailed ? "failed"
         : !windowOpen ? "ineligible"
         : "done"
-      const until = captcha || phoneBind || !windowOpen ? nextBeijing8() : undefined
+      const until = captcha || phoneBind ? nextBeijing8() : !windowOpen ? (gateUntil || nextBeijing8()) : undefined
       return {
         outcome,
         credit: credit || undefined,
