@@ -84,9 +84,13 @@ export async function fetchOAuthCode({ challenge, sessionCookie, userAgent, redi
     signal: signal ? AbortSignal.any([AbortSignal.timeout(30_000), signal]) : AbortSignal.timeout(30_000),
   })
   if (res.status !== 302) {
+    // 不读不 cancel 的 body 会占住 socket 直到 GC（第十六轮 P2，exchangeOAuthCode 有读唯独这条漏）。
+    try { res.body?.cancel().catch(() => {}) } catch {}
     throw new Error(`补签 authorize 期望 302，实际 ${res.status}（cookie 可能已失效）`)
   }
-  return codeFromLocation(res.headers.get("location") || "")
+  const location = res.headers.get("location") || ""
+  try { res.body?.cancel().catch(() => {}) } catch {}
+  return codeFromLocation(location)
 }
 
 /** 只读一次响应体（文档坑 5.6：text() 之后再 json() 会炸） */

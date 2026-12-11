@@ -427,9 +427,10 @@ export function makeCheckin(c) {
           // 不再静默走 done 让奖励过期（第四轮 P2）。
           if (!claimed) checkinFailed = true
         }
-        // settle 没完成（结算中/超时）且什么都没领到 → 报 failed 让宿主当天重试，
-        // 不能静默 done 让晚到奖励孤儿化（第十轮 P1：failed 为空的 done:false 也曾漏网）。
-        if (!settle.done && !settle.aborted && !claimed) checkinFailed = true
+        // settle 没完成（结算中/超时/被取消）且什么都没领到 → 报 failed 让宿主当天重试，
+        // 不能静默 done 让晚到奖励孤儿化（第十轮 P1；第十六轮 P1：aborted 分支也曾漏网，
+        // 取消落 done 终态宿主当天不再重试，晚到 claimable 零点重置丢失）。claimed>0 仍按 claimed 优先。
+        if (!settle.done && !claimed) checkinFailed = true
         parts.push(`每日任务进度 ${settle.tasks.map((t) => `${t.progress}/${t.target}`).join("、")}`)
 
         if (stateFile) {

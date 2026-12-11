@@ -61,11 +61,14 @@ export function makeLoader(c, deps = {}) {
                 init.signal.addEventListener("abort", onAbort, { once: true })
               })
             : null
-          const p = fetchImpl(input, { ...init, signal })
-          // 超时/取消先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
-          // 晚到的 Response body 既不消费也不取消会泄漏流/连接，已 abort 时主动 cancel（第十轮 P2）。
-          p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.().catch(() => {}) } catch {} } }, () => {})
           try {
+            // fetchImpl 同步抛错（或 AbortSignal.any 对非法 signal 抛 TypeError）也必须走 finally
+            // 清 timer/listener：否则 ttfb 定时器挂着、timeout promise 无 handler 拒绝 →
+            // unhandledRejection（Node 默认崩进程；生产 ttfbMs=180s）。故 fetchImpl 调用挪进 try（第十六轮 P2）。
+            const p = fetchImpl(input, { ...init, signal })
+            // 超时/取消先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
+            // 晚到的 Response body 既不消费也不取消会泄漏流/连接，已 abort 时主动 cancel（第十轮 P2）。
+            p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.().catch(() => {}) } catch {} } }, () => {})
             const racers = [p, timeout, aborted].filter(Boolean)
             return await (racers.length > 1 ? Promise.race(racers) : p)
           } catch (e) {

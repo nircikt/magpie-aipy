@@ -92,7 +92,7 @@ export async function runRemoteTask({
       const codeOk = hasNum(j?.code) && (codeNum === 0 || codeNum === 200)
       const errObj = j?.error
       const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
-      const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
+      const errIsSuccess = hasNum(errObj?.code) && (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0 && !TOO_LONG.test(String(errObj?.message ?? ""))
       const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
       const isErr =
         errIsStr ||

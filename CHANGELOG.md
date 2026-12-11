@@ -2,6 +2,22 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.15 — 2026-12-11
+
+第十六轮 fresh-eyes 复审（深读核心网络路径 api/checkin/relay/oauth）：第十五轮代码零回归，补 1 个 P1 + 3 个 P2：
+
+- **P1 签到 settle 等待中被取消不再落 done**：满进度待结算或补任务后进 settle 轮询，用户在 sleep 期间取消，
+  settle 返回 aborted，原来 outcome 矩阵因 !settle.aborted 跳过置 failed → 落 done 终态，宿主当天不再重试，
+  晚到 claimable 零点重置丢失。删掉 !settle.aborted 条件，取消+零领取落 failed 交宿主重试；claimed>0 仍 claimed 优先。
+- **fetchOAuthCode 响应体两路径都 cancel**：补签 authorize 非 302 throw 前、302 return 前都不读不 cancel body，
+  undici 下未消费 body 占住 socket 直到 GC。补 res.body.cancel().catch，与 exchangeOAuthCode 对齐。
+- **runRemoteTask 非 SSE 分支 errIsSuccess 排除 TOO_LONG**：十三轮修 relay、十四轮同步 SSE 分支，非 SSE 分支漏网；
+  200+JSON {error:{code:0,message:maximum context length}} 被当成功 → attempted 虚增 → stalled 封死。补 !TOO_LONG。
+- **loader fetchImpl 同步抛错也走 finally 清理**：fetchImpl 调用原在 try 外，同步 throw（或 AbortSignal.any 非法 signal
+  抛 TypeError）绕过 finally → ttfb 定时器不清、timeout promise 无 handler 拒绝 → unhandledRejection。挪进 try。
+
+回归测试 142 → 146 全绿，契约自检全部通过。
+
 ## 1.1.14 — 2026-12-11
 
 第十五轮 fresh-eyes 复审（补 aipy-local/index/accounts/invite/store/usage 窗口）：第十四轮代码零回归，补 1 个 P1 + 8 个 P2：

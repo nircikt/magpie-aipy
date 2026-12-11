@@ -1494,3 +1494,65 @@ test("手机号登录粘贴回退：callback 接 {signal}，已取消零网络�
     process.env.USERPROFILE = old
   }
 })
+
+// ── 第十六轮（1.1.15）─────────────────────────────────────────────────────
+
+test("runRemoteTask：非 SSE 上下文过长 code:0 信封判败（TOO_LONG 排除，与 SSE/relay 对齐）（第十六轮 P2）", async () => {
+  const r = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => jsonRes(200, { error: { code: "0", message: "maximum context length exceeded" } }) })
+  assert.equal(r.ok, false, "上下文过长不该当成功（attempted 虚增 → stalled 封死）")
+})
+
+test("makeLoader：fetchImpl 同步抛错也清 timer/listener，不触发 unhandledRejection（第十六轮 P2）", async () => {
+  const seen = []
+  const onUnhandled = (e) => seen.push(String(e?.message ?? e))
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    const loader = makeLoader(ctx, { ttfbMs: 80, fetchImpl: () => { throw new Error("sync boom") } })
+    const l = await loader(async () => ({ key: "k" }))
+    await assert.rejects(l.fetch("http://x/v1/chat/completions", { method: "POST", body: "{}" }), /sync boom/)
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(seen.filter((s) => s.includes("ttfb_timeout")).length, 0, "同步抛错后 ttfb 定时器必须被清，不能晚拒绝")
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled)
+  }
+})
+
+test("makeCheckin：settle 等待中被取消 + 零领取 → outcome failed 不孤儿化（第十六轮 P1）", async (t) => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  configureFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/api/user/checkin/status")) return jsonRes(200, { success: true, data: { checked_in_today: true, cycle_day: 3, user_level: 0 } })
+    if (u.includes("/api/user/daily_tasks/status")) return jsonRes(200, { success: true, data: { tasks: [{ task_type: "daily_ai_1", title: "T", status: "in_progress", progress: 1, target: 1 }] } })
+    if (u.includes("/api/user/self")) return jsonRes(200, { success: true, data: { id: 1, quota: 100 } })
+    return jsonRes(200, { success: true, data: {} })
+  })
+  try {
+    const ac = new AbortController()
+    const hook = makeCheckin({ PROVIDER: "aipy" })
+    const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u-cancel", key: "sk-x" }), {}, { signal: ac.signal })
+    for (let i = 0; i < 3; i++) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(1000) }
+    ac.abort(new Error("user_cancel"))
+    for (let i = 0; i < 4; i++) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(1000) }
+    await new Promise((r) => setImmediate(r))
+    const r = await p
+    assert.equal(r.outcome, "failed", "取消+零领取必须 failed 让宿主当天重试，不能 done 孤儿化（旧代码落 done）")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("fetchOAuthCode：非302/302 都 cancel 响应体，不泄漏连接（第十六轮 P2）", async () => {
+  let cancelled = 0
+  const mkRes = (status, headers) => new Response(new ReadableStream({ cancel() { cancelled++ } }), { status, headers })
+  configureFetch(async () => mkRes(200, {}))
+  await assert.rejects(fetchOAuthCode({ challenge: "c", sessionCookie: "s" }), /期望 302/)
+  assert.ok(cancelled >= 1, "非302 throw 前必须 cancel body")
+  cancelled = 0
+  configureFetch(async () => mkRes(302, { location: "aipy-pro://oauth?code=abc" }))
+  const code = await fetchOAuthCode({ challenge: "c", sessionCookie: "s" })
+  assert.equal(code, "abc")
+  assert.ok(cancelled >= 1, "302 成功路径也必须 cancel body")
+})
