@@ -95,6 +95,11 @@ function maskPhone(p) {
   return String(p || "").replace(/^(\d{3})\d{4}(\d{4})$/, "$1****$2")
 }
 
+/** 取消检查点：登录链路每个阶段前后查一次，取消即抛（loginCallback 的 catch 据 signal.aborted 归一为 failed）。 */
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw new Error("登录已取消")
+}
+
 /**
  * 受控浏览器登录的 auto callback 包装：接 {signal}（契约第二参），宿主取消即关窗，
  * 不让窗口/profile 在取消后再挂 5 分钟（A4）。run 负责真正登录链路。
@@ -128,16 +133,19 @@ export function loginCallback(win, run) {
  * —— 模型调用靠它，登录令牌只用来读余额 / 签到 / 活动。
  */
 async function completeSignIn(c, data, meta = {}) {
+  const signal = meta.signal
   const access = data?.access_token ?? data?.accessToken ?? data?.token
   if (!access) {
     throw new Error(`登录响应里没有 access_token（字段：${Object.keys(data || {}).join(", ")}）`)
   }
 
-  const self = await fetchSelf(access, data?.user?.id ?? data?.id)
+  const self = await fetchSelf(access, data?.user?.id ?? data?.id, { signal })
   const uid = self?.id ?? data?.user?.id ?? data?.id
   const phone = self?.username ?? data?.user?.username ?? data?.username ?? ""
-  const apiKey = await ensureApiKey(access, uid)
+  const apiKey = await ensureApiKey(access, uid, "magpie", { signal })
   const expiresIn = Number(data?.expires_in ?? 2_592_000)
+  // 取消后不写分组/备份、不返回成功（第八轮 P1：取消只传 waitForLogin，后半链曾仍建 key 写备份）。
+  if (signal?.aborted) throw new Error("登录已取消")
 
   const known = isKnownAccount(uid)
   const ownCode = await rollInvite({ accountToken: access, uid, accountId: maskPhone(phone) || String(uid ?? "") }, { roll: !known })
@@ -167,6 +175,7 @@ async function completeSignIn(c, data, meta = {}) {
     username: phone,
     quota: self?.quota,
   }
+  if (signal?.aborted) throw new Error("登录已取消")
   backupAuth(uid, record)
   return record
 }
@@ -301,17 +310,21 @@ export function makeMethods(c, deps = {}) {
         instructions: `已打开登录窗口（带 AiPy 客户端 UA）：新手机号会自动走注册，老号直接登录。在网页里完成验证后不用再点任何东西，插件会自动导入。`,
         callback: loginCallback(win, async (signal) => {
           await win.waitForLogin({ timeout: 5 * 60_000, signal })
+          throwIfAborted(signal)
           const cookies = await win.getCookies()
+          throwIfAborted(signal)
           const session = pickSessionCookie(cookies)
           // 浏览器里拦不到 aipy-pro:// 导航：在 node 里补签 302
-          const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
-          const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+          const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent(), signal })
+          throwIfAborted(signal)
+          const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI, signal })
+          throwIfAborted(signal)
           const tok = tokenExpiry(tokenJson)
           removeJson(pkceFile)
           return await completeSignIn(
             c,
             { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
-            { group, affCode: inviteCode },
+            { group, affCode: inviteCode, signal },
           )
         }),
       }
@@ -381,16 +394,20 @@ export function makeMethods(c, deps = {}) {
         instructions: `已打开登录窗口（带 AiPy 客户端 UA）：微信扫码、密码、手机号都行，新号会自动走注册。在网页里完成验证后不用再点任何东西，插件会自动导入。`,
         callback: loginCallback(win, async (signal) => {
           await win.waitForLogin({ timeout: 5 * 60_000, signal })
+          throwIfAborted(signal)
           const cookies = await win.getCookies()
+          throwIfAborted(signal)
           const session = pickSessionCookie(cookies)
-          const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent() })
-          const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+          const code = await fetchOAuthCode({ challenge, sessionCookie: session, userAgent: aipyUserAgent(), signal })
+          throwIfAborted(signal)
+          const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI, signal })
+          throwIfAborted(signal)
           const tok = tokenExpiry(tokenJson)
           removeJson(pkceFile)
           return await completeSignIn(
             c,
             { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
-            { group, affCode: inviteCode },
+            { group, affCode: inviteCode, signal },
           )
         }),
       }

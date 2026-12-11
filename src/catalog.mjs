@@ -86,7 +86,9 @@ export async function loadActivities(opts = {}) {
   if (!force && fresh) return Array.isArray(cached.list) ? cached.list : []
   try {
     const list = await loader()
-    if (!list.length) return Array.isArray(cached?.list) ? cached.list : []
+    // 成功的合法数组（含空数组＝活动全下架）都写缓存并返回；只有异常/非法形状才回退旧缓存。
+    // 否则上游撤下所有活动后，旧缓存里的活动会长期复活（第八轮 P2）。
+    if (!Array.isArray(list)) return Array.isArray(cached?.list) ? cached.list : []
     writeJson(ACTIVITY_FILE(), { at: new Date().toISOString(), list })
     return list
   } catch {

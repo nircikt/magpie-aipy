@@ -267,15 +267,23 @@ export async function submitActivityApplication(token, uid, { activity_id, conte
 }
 
 
-/** 拿一个可用的 API key：优先 status===1 且不限额的，再退任何 status===1，没有就创建一把 */
+/** 拿一个可用的 API key：只复用「无限额度 + 无模型/IP 限制 + 未过期」的通用令牌，没有就创建一把 */
 export async function ensureApiKey(token, uid, name = "magpie", opts = {}) {
   const tokens = await fetchTokenList(token, uid, opts)
+  const nowSec = Date.now() / 1000
   const live = tokens.filter((t) => Number(t?.status) === 1 && t?.key)
-  // 不限额令牌优先：用户自建的限额/限模型令牌可能余额受限或模型受限，
-  // 选中它会让聊天 403「API令牌余额受限」而账号其实有钱。
-  const unlimited = live.find((t) => t?.unlimited_quota === true)
-  const picked = unlimited ?? live[0]
-  if (picked) return picked.key
+  // 用户自建的限模型/限 IP/已过期令牌即便 unlimited_quota=true，选中也会聊天 403「API令牌余额受限」
+  // 或模型受限而账号其实有钱（第八轮 P1）。expired_time<0＝永不过期（new-api 约定）。
+  const unrestricted = live.find(
+    (t) =>
+      t?.unlimited_quota === true &&
+      !t?.model_limits_enabled &&
+      String(t?.allow_ips ?? "").trim() === "" &&
+      (t?.expired_time == null || Number(t.expired_time) < 0 || Number(t.expired_time) > nowSec),
+  )
+  if (unrestricted) return unrestricted.key
+  // 没有完全无限制的通用令牌 → 创建插件专用令牌（createApiToken 建的是 unlimited/无模型/IP限制/永不过期），
+  // 不拿受限令牌凑数。
   const created = await createApiToken(token, uid, `${name}-${Date.now().toString(36)}`, opts)
   const key = created?.key ?? created?.data?.key
   if (!key) throw new ApiError("令牌列表为空，创建新令牌也没有返回 key", { url: `${WEB}/api/token/` })

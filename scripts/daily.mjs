@@ -16,7 +16,7 @@ import { checkinStatus, doCheckin, dailyTaskStatus, claimDailyTask, fetchSelf } 
 import { QUOTA_PER_STONE, CHECKIN_WINDOW, PROVIDER_NAME } from "../src/context.mjs"
 import { readTrustokenToken } from "../src/aipy-local.mjs"
 import { loadActivities, loadLevels } from "../src/catalog.mjs"
-import { activitySummary, levelText } from "../src/activities.mjs"
+import { activitySummary, levelText, levelName } from "../src/activities.mjs"
 
 for (const s of [process.stdout, process.stderr]) {
   try {
@@ -39,6 +39,16 @@ const mask = (p) => String(p || "").replace(/^(\d{3})\d{4}(\d{4})$/, "$1****$2")
 
 async function main() {
   const dry = flag("--dry-run")
+
+  // --activities：只列活动与等级（两张表均公开，免凭据；绝不签到/领奖，第八轮 P2）。
+  if (flag("--activities")) {
+    const levels = await loadLevels()
+    const acts = await loadActivities({ force: true })
+    console.log(`活动：${activitySummary(acts, Date.now(), 5) || "暂无进行中的活动"}`)
+    console.log(`等级门槛：${levels.map((r) => `${levelName(r.level)} ${r.threshold} 天`).join("；") || "无"}`)
+    process.exit(0)
+  }
+
   const pkgToken = valueOf("--token")
   const local = pkgToken ? null : await readTrustokenToken()
   const token = pkgToken || local?.access_token || String(process.env.TRUSTOKEN_TOKEN || "").trim()

@@ -83,9 +83,15 @@ export function buildModels(live, pricing) {
   return out
 }
 
-/** 静态表 + 动态表合并：动态优先，静态补位（接口抖动不会把列表清空） */
+/** 静态表 + 动态表合并：动态优先，静态只补「上游未出现」项（接口抖动不会把列表清空） */
 export function mergeModels(live, pricing) {
   const out = offlineCatalog(pricing)
+  // live 里明确出现、但被 isUsable 判为不适用的（lock/vip/非 chat），静态补位不能复活它，
+  // 否则上游已锁死的模型仍留在目录里选中必报错（第八轮 P2）。整体接口失败 live=[] 时不删，按原降级。
+  for (const m of live || []) {
+    const id = String(m?.id ?? "")
+    if (id && !isUsable(m)) delete out[id]
+  }
   for (const [id, model] of Object.entries(buildModels(live, pricing))) out[id] = model
   return out
 }

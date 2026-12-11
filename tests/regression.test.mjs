@@ -9,7 +9,9 @@ import { test, after } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
+import { spawnSync } from "node:child_process"
+import { pathToFileURL } from "node:url"
 
 import { classifyRefusal, classifyMessage, readBodyText, bodyTimeoutResponse, rewriteRefusal } from "../src/status.mjs"
 import { normalizeUpstream, wrapSseWatchdog } from "../src/relay.mjs"
@@ -20,11 +22,14 @@ import { makeRefresh } from "../src/hooks/refresh.mjs"
 import { makeLoader } from "../src/hooks/loader.mjs"
 import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
-import { writeJson, readJson } from "../src/store.mjs"
+import { writeJson, readJson, fileOf } from "../src/store.mjs"
 import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin } from "../src/hooks/checkin.mjs"
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
-import { ApiError, configureFetch, createApiToken, fetchBillingBalance } from "../src/api.mjs"
+import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureApiKey } from "../src/api.mjs"
+import { mergeModels, offlineCatalog } from "../src/models.mjs"
+import { loadActivities } from "../src/catalog.mjs"
+import { fetchOAuthCode, exchangeOAuthCode } from "../src/oauth.mjs"
 import { ctx } from "../src/context.mjs"
 
 const tmpDirs = []
@@ -759,5 +764,138 @@ test("fetchBillingBalance：hard_limit_usd 空白/布尔/数组 → 抛 ApiError
       text: async () => JSON.stringify(String(url).includes("subscription") ? { hard_limit_usd: v } : { total_usage: 100 }),
     }))
     await assert.rejects(() => fetchBillingBalance("k"), ApiError, `hard_limit_usd=${JSON.stringify(v)} 应抛错`)
+  }
+})
+
+// ── 第八轮（1.1.7）──────────────────────────────────────────────────────
+
+test("mergeModels：上游明确 lock 的模型不被静态补位复活；静态独有项保留（第八轮 P2）", () => {
+  const pricing = new Map()
+  const live = [
+    { id: "qwen3.8-flash", tags: [{ value: "lock" }] },
+    { id: "brand-new-model", name: "新模型" },
+  ]
+  const merged = mergeModels(live, pricing)
+  assert.equal(merged["qwen3.8-flash"], undefined, "上游已锁死的模型不能留在目录里")
+  assert.ok(merged["brand-new-model"], "上游新模型要进目录")
+  const staticOnly = Object.keys(offlineCatalog(pricing)).find((id) => !live.some((m) => m.id === id))
+  assert.ok(merged[staticOnly], "上游未出现的静态项仍补位")
+  // 整体接口失败（live=[]）→ 静态兜底完整，不删任何项
+  assert.deepEqual(Object.keys(mergeModels([], pricing)).sort(), Object.keys(offlineCatalog(pricing)).sort())
+})
+
+test("loadActivities：成功空数组（活动全下架）写空缓存并返回空，不复旧活动（第八轮 P2）", async () => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const f = fileOf("activities", { siteId: "aipy" })
+    mkdirSync(dirname(f), { recursive: true })
+    writeJson(f, { at: "2000-01-01T00:00:00.000Z", list: [{ id: 9, name: "已下架活动", status: true }] })
+    let hits = 0
+    const out = await loadActivities({ force: true, loader: async () => { hits++; return [] } })
+    assert.equal(hits, 1)
+    assert.deepEqual(out, [], "成功的空数组就是真相，不能拿旧缓存顶替")
+    const saved = readJson(f, null)
+    assert.deepEqual(saved.list, [])
+    assert.ok(Date.parse(saved.at) > Date.parse("2020-01-01"), "缓存时间要更新")
+    // loader 抛错 → 仍回退缓存（此时是空缓存）
+    const out2 = await loadActivities({ force: true, loader: async () => { throw new Error("net down") } })
+    assert.deepEqual(out2, [])
+  } finally {
+    process.env.USERPROFILE = oldProfile
+  }
+})
+
+test("daily.mjs --activities：只列活动与等级，零签到/领奖 POST，免凭据（第八轮 P2）", () => {
+  const home = mkTmp()
+  const log = join(home, "req.log")
+  writeFileSync(log, "")
+  const daily = join(import.meta.dirname, "..", "scripts", "daily.mjs")
+  const stub = pathToFileURL(join(import.meta.dirname, "fixtures", "daily-stub.mjs")).href
+  const r = spawnSync(process.execPath, ["--import", stub, daily, "--activities"], {
+    env: { ...process.env, USERPROFILE: home, AIPY_TEST_LOG: log },
+    encoding: "utf8",
+    timeout: 30_000,
+  })
+  assert.equal(r.status, 0, `退出码应为 0：${r.stderr}`)
+  const lines = readFileSync(log, "utf8").trim().split("\n").filter(Boolean)
+  assert.ok(lines.length >= 2, "等级与活动两张公开表都要查")
+  assert.ok(lines.every((l) => l.startsWith("GET ")), `只允许 GET：${lines.join(" | ")}`)
+  assert.ok(!lines.some((l) => /checkin|claim/.test(l)), "绝不能签到/领奖")
+  assert.match(r.stdout, /活动：/)
+  assert.match(r.stdout, /等级门槛：/)
+})
+
+test("ensureApiKey：限模型/限 IP 的无限令牌不复用，选通用无限制令牌（第八轮 P1）", async () => {
+  const calls = []
+  configureFetch(async (url, init = {}) => {
+    calls.push(`${init.method || "GET"} ${url}`)
+    return jsonRes(200, { success: true, data: [
+      { status: 1, key: "sk-restricted", unlimited_quota: true, model_limits_enabled: true, model_limits: "only-one-model", allow_ips: "192.0.2.1", expired_time: -1 },
+      { status: 1, key: "sk-clean", unlimited_quota: true, model_limits_enabled: false, allow_ips: "", expired_time: -1 },
+    ] })
+  })
+  const key = await ensureApiKey("tok", 1)
+  assert.equal(key, "sk-clean", "受限令牌会让聊天 403/模型受限，必须跳过")
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].startsWith("GET "), "有通用令牌时不创建")
+})
+
+test("ensureApiKey：只剩受限/过期令牌 → 创建插件专用令牌，不拿受限凑数（第八轮 P1）", async () => {
+  const calls = []
+  configureFetch(async (url, init = {}) => {
+    calls.push(`${init.method || "GET"} ${url}`)
+    if ((init.method || "GET") === "POST") return jsonRes(200, { success: true, data: { key: "sk-fresh" } })
+    return jsonRes(200, { success: true, data: [
+      { status: 1, key: "sk-model-limited", unlimited_quota: true, model_limits_enabled: true, allow_ips: "", expired_time: -1 },
+      { status: 1, key: "sk-expired", unlimited_quota: true, model_limits_enabled: false, allow_ips: "", expired_time: 1 },
+      { status: 1, key: "sk-ips", unlimited_quota: true, model_limits_enabled: false, allow_ips: "192.0.2.1", expired_time: -1 },
+    ] })
+  })
+  const key = await ensureApiKey("tok", 1)
+  assert.equal(key, "sk-fresh")
+  assert.equal(calls.filter((c) => c.startsWith("POST ")).length, 1)
+})
+
+test("fetchOAuthCode/exchangeOAuthCode：外部取消信号合并进请求（第八轮 P1，取消即中断）", async () => {
+  const seen = []
+  configureFetch(async (url, init = {}) => {
+    seen.push(init.signal?.aborted === true)
+    throw new DOMException("aborted", "AbortError")
+  })
+  const ac = new AbortController()
+  ac.abort()
+  await assert.rejects(fetchOAuthCode({ challenge: "c", sessionCookie: "s", signal: ac.signal }))
+  await assert.rejects(exchangeOAuthCode({ code: "x", verifier: "v", redirectUri: "aipy-pro://oauth", signal: ac.signal }))
+  assert.deepEqual(seen, [true, true], "两步的实际请求信号都必须已取消")
+})
+
+test("浏览器登录：getCookies 后取消 → 零后续网络、不写备份、返回 failed（第八轮 P1）", async () => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  const calls = []
+  configureFetch(async (url) => { calls.push(String(url)); return jsonRes(200, { success: true, data: {} }) })
+  try {
+    const ac = new AbortController()
+    let closed = 0
+    const win = {
+      async waitForLogin() {},
+      async getCookies() { ac.abort(); return [{ name: "session", value: "s1" }] },
+      async close() { closed++ },
+    }
+    const methods = makeMethods(ctx, { launchWindow: async () => win })
+    const auth = await methods[2].authorize()
+    const out = await auth.callback({ signal: ac.signal })
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /登录已取消/)
+    assert.equal(calls.length, 0, "取消后不能再发任何请求（兑换 token/建 key 都不行）")
+    assert.ok(closed >= 1, "窗口要关")
+    let backups = []
+    try { backups = readdirSync(join(home, ".cache", "magpie")).filter((f) => /^aipy-auth-/.test(f)) } catch {}
+    assert.equal(backups.length, 0, "取消后不能写账号备份")
+  } finally {
+    process.env.USERPROFILE = oldProfile
   }
 })

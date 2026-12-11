@@ -68,7 +68,7 @@ export function codeFromLocation(location) {
  * node 补签：带浏览器拷来的 session cookie + AiPy UA 重新 GET authorize，
  * redirect:"manual" 读 302 的 Location 拿 code（文档 5.1：浏览器里拦不到自定义协议）。
  */
-export async function fetchOAuthCode({ challenge, sessionCookie, userAgent, redirectUri = AIPY_REDIRECT_URI }) {
+export async function fetchOAuthCode({ challenge, sessionCookie, userAgent, redirectUri = AIPY_REDIRECT_URI, signal }) {
   if (!sessionCookie) throw new Error("缺少 session cookie，无法补签 OAuth code")
   const res = await fetchOf()(authorizeUrlFor(challenge, redirectUri), {
     redirect: "manual",
@@ -78,7 +78,8 @@ export async function fetchOAuthCode({ challenge, sessionCookie, userAgent, redi
       "user-agent": userAgent || AIPY_UA,
       accept: "text/html,application/xhtml+xml",
     },
-    signal: AbortSignal.timeout(30_000),
+    // 外部取消信号与 30s 超时合并：宿主取消登录时这一步也立即中断（第八轮 P1）。
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(30_000), signal]) : AbortSignal.timeout(30_000),
   })
   if (res.status !== 302) {
     throw new Error(`补签 authorize 期望 302，实际 ${res.status}（cookie 可能已失效）`)
@@ -113,7 +114,7 @@ export function tokenExpiry(json, now = Date.now()) {
 }
 
 /** 用授权码换 token（PKCE） */
-export async function exchangeOAuthCode({ code, verifier, redirectUri }) {
+export async function exchangeOAuthCode({ code, verifier, redirectUri, signal }) {
   const body = new URLSearchParams({
     code,
     redirect_uri: redirectUri,
@@ -130,7 +131,8 @@ export async function exchangeOAuthCode({ code, verifier, redirectUri }) {
       "user-agent": AIPY_UA,
     },
     body,
-    signal: AbortSignal.timeout(30_000),
+    // 外部取消信号与 30s 超时合并：宿主取消登录时兑换 token 也立即中断（第八轮 P1）。
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(30_000), signal]) : AbortSignal.timeout(30_000),
   })
   const json = await readJsonBody(res)
   if (!res.ok) {
