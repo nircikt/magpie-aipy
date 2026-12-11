@@ -1898,3 +1898,13 @@ test("ensureApiKey：复用判据走 isPermanentUnrestricted（不再接受未�
   assert.match(src, /live\.find\(isPermanentUnrestricted\)/)
   assert.ok(!src.includes("Number(t.expired_time) > nowSec"), "旧的「未过期即可」分支必须移除")
 })
+
+// ── 第二十六轮：README 与实现的文档漂移 ───────────────────────────────
+test("README：四种登录（含从备份恢复）且无 FFFD；邀请奖励与实测口径一致", async () => {
+  const doc = readFileSync(new URL("../README.md", import.meta.url), "utf8")
+  assert.ok(doc.includes("四种登录"), "登录入口是四条（methods 恒定四条），README 不能写三种")
+  assert.ok(doc.includes("从备份恢复账号"), "第四条入口必须在 README 有行")
+  assert.ok(!doc.includes("三种登录") && !doc.includes("三个入口"), "旧口径必须清除")
+  assert.ok(doc.includes("1,000 灵石 / 人"), "邀请人奖励实测 quota_for_inviter=5,000,000=1000 灵石，不是 500")
+  assert.equal([...doc].filter((c) => c === "\uFFFD").length, 0, "README 不得含替换符")
+})
