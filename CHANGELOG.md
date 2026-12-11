@@ -1,3 +1,9 @@
+## 1.1.24
+
+- 修复 ensureApiKey 复用带到期时间的未过期临时令牌：插件核心假设是 apiKey 永久（refresh 30 天自续 / usage 计费降级 / 备份恢复都依赖它），复用一把 1 小时后到期的令牌 = 到期后模型调用静默全死、refresh 探活 401 冤报登录失效。现只复用永久令牌（expired_time<0 或缺字段），判据抽成可测的 isPermanentUnrestricted；没有永久令牌就建一把（createApiToken 建的就是永久无限制）。
+- 活体探针全绿：/api/token/ 分页 0 基确认（p=0 有数据 p=1 空）、令牌复用 reuse=true tokens 1→1、计费对拍 84.04=420189/5000 逐位一致、四张公开表形状正常、签到/任务状态正常。
+- methods 1-80 / check.mjs / package.json 元数据一致性过审；至此全部源文件与脚本深审完毕。
+- 回归 177/177 + scripts/check.mjs 全绿。
 ## 1.1.23
 
 - 修复 waitForLogin 轮询取消迟滞（r22/r23 取消信号同族最后一处）：浏览器登录等待循环的 sleep(1500) 不响应 signal，宿主取消后仍多挂最多 1.5 秒才抛「登录已取消」。sleep 改为可被 abort 提前唤醒（与 checkin.mjs 同款），轮询透传 signal；rmSync 重试等不传 signal 的调用点行为不变。

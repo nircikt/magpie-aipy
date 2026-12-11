@@ -279,20 +279,28 @@ export async function submitActivityApplication(token, uid, { activity_id, conte
 }
 
 
-/** 拿一个可用的 API key：只复用「无限额度 + 无模型/IP 限制 + 未过期」的通用令牌，没有就创建一把 */
+/** 复用判据：只认「无限额度 + 无模型/IP 限制 + **永久**」的通用令牌。
+ *  带到期时间的令牌（哪怕还没到期）也不复用（r25 自检）：插件的核心假设是 apiKey 永久
+ *  （refresh.mjs 的 30 天自续、usage 的计费降级、备份恢复都建立在它上）。复用一把
+ *  1 小时后到期的临时令牌 = 1 小时后模型调用静默全死、refresh 探活 401 冤报登录失效。
+ *  expired_time<0＝永不过期（new-api 约定）；null/缺字段按永久处理（与原口径一致）。
+ *  没有永久令牌就 createApiToken 建一把（它建的就是 unlimited/无限制/永不过期）。 */
+export function isPermanentUnrestricted(t) {
+  return (
+    t?.unlimited_quota === true &&
+    !t?.model_limits_enabled &&
+    String(t?.allow_ips ?? "").trim() === "" &&
+    (t?.expired_time == null || Number(t.expired_time) < 0)
+  )
+}
+
+/** 拿一个可用的 API key：只复用永久且无限制的通用令牌，没有就创建一把 */
 export async function ensureApiKey(token, uid, name = "magpie", opts = {}) {
   const tokens = await fetchTokenList(token, uid, opts)
-  const nowSec = Date.now() / 1000
   const live = tokens.filter((t) => Number(t?.status) === 1 && t?.key)
   // 用户自建的限模型/限 IP/已过期令牌即便 unlimited_quota=true，选中也会聊天 403「API令牌余额受限」
-  // 或模型受限而账号其实有钱（第八轮 P1）。expired_time<0＝永不过期（new-api 约定）。
-  const unrestricted = live.find(
-    (t) =>
-      t?.unlimited_quota === true &&
-      !t?.model_limits_enabled &&
-      String(t?.allow_ips ?? "").trim() === "" &&
-      (t?.expired_time == null || Number(t.expired_time) < 0 || Number(t.expired_time) > nowSec),
-  )
+  // 或模型受限而账号其实有钱（第八轮 P1）。带到期时间的未过期令牌同样不凑数（r25，见上）。
+  const unrestricted = live.find(isPermanentUnrestricted)
   if (unrestricted) return unrestricted.key
   // 没有完全无限制的通用令牌 → 创建插件专用令牌（createApiToken 建的是 unlimited/无模型/IP限制/永不过期），
   // 不拿受限令牌凑数。

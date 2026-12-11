@@ -1878,3 +1878,23 @@ test("waitForLogin：轮询 sleep 响应取消信号（取消即醒，不再多�
   // 其余 sleep 调用点（rmSync 重试）不传 signal，行为不变
   assert.ok(src.includes("await sleep(300)"), "重试 sleep 保持原样")
 })
+
+// ── 第二十五轮：ensureApiKey 只复用永久令牌 ───────────────────────────
+test("isPermanentUnrestricted：带到期时间的未过期令牌不复用（apiKey 永久假设）", async () => {
+  const { isPermanentUnrestricted } = await import("../src/api.mjs")
+  const base = { unlimited_quota: true, model_limits_enabled: false, allow_ips: "" }
+  const nowSec = Date.now() / 1000
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: -1 }), true, "永不过期 ✓")
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: null }), true, "缺字段按永久 ✓")
+  assert.equal(isPermanentUnrestricted({ ...base }), true)
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: nowSec + 3600 }), false, "1 小时后到期的临时令牌必须拒收（旧代码会复用 → 1 小时后模型调用静默全死）")
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: nowSec - 10 }), false, "已过期 ✗")
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: -1, model_limits_enabled: true }), false, "限模型 ✗")
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: -1, allow_ips: "1.2.3.4" }), false, "限 IP ✗")
+  assert.equal(isPermanentUnrestricted({ ...base, expired_time: -1, unlimited_quota: false }), false, "有限额度 ✗")
+})
+test("ensureApiKey：复用判据走 isPermanentUnrestricted（不再接受未过期临时令牌）", async () => {
+  const src = readFileSync(new URL("../src/api.mjs", import.meta.url), "utf8")
+  assert.match(src, /live\.find\(isPermanentUnrestricted\)/)
+  assert.ok(!src.includes("Number(t.expired_time) > nowSec"), "旧的「未过期即可」分支必须移除")
+})
