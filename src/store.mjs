@@ -34,9 +34,13 @@ function cacheDir() {
  * `account` 传了就按账号隔离 —— **凡是每账号不同的数据都必须传它**。
  */
 export function fileOf(kind, { siteId, account } = {}) {
+  // account/siteId 可能含 Windows 非法文件名字符（如掩码手机号 138****0000 的 *），
+  // 不 sanitize 则 writeJson 恒 false 静默失败——PKCE verifier 在主平台 Windows 永远落不了盘
+  // （第十五轮 P1）。非法字符与控制字符一律替换成 _，读侧同走 fileOf 故口径一致。
+  const safe = (s) => String(s).replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
   const parts = [PREFIX, kind]
-  if (siteId) parts.push(String(siteId))
-  const name = parts.join("-") + (account ? `__${String(account)}` : "") + ".json"
+  if (siteId) parts.push(safe(siteId))
+  const name = parts.join("-") + (account ? `__${safe(account)}` : "") + ".json"
   return join(cacheDir(), name)
 }
 

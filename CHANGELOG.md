@@ -2,6 +2,30 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.14 — 2026-12-11
+
+第十五轮 fresh-eyes 复审（补 aipy-local/index/accounts/invite/store/usage 窗口）：第十四轮代码零回归，补 1 个 P1 + 8 个 P2：
+
+- **P1 文件名 sanitize**：fileOf 的 account/siteId 含 Windows 非法字符（掩码手机号 138****0000 的 *）时
+  writeJson 恒 false 静默失败——手机号登录的 PKCE verifier 在主平台 Windows 永远落不了盘，进程被杀后
+  复用同一对 PKCE 避免弹回旧授权页的机制完全失效。非法字符与控制字符一律替换成 _。
+- **晚到 errored body 的 cancel 拒绝被吞**：loader 晚到 Response body 已 errored 时 cancel() 返回 rejected
+  promise，原来只 try/catch 挡同步抛 → unhandledRejection（Node 默认致命）。补 .catch，与 status.mjs 同款。
+- **额度构造器 amount/limit/span 过 hasNum**：十四轮只修了 balance/used，这三处仍用裸 Number，
+  null/true/[18000]/false 被骗成 0/1/18000 放行。同口径补 hasNum。
+- **钱包型窗口补拦 limit/aside**：注释明言 wallet 不写 used/limit/aside，原来只拦 used；
+  给 limit 被当占比、aside 整条丢掉，正是构造器要拦的静默失败。
+- **粘贴 code 回退 callback 接 {signal}**：第八轮取消贯穿只修了 auto 路径，两条粘贴回退 callback 无视
+  契约第二参 {signal}，已 abort 仍发 4 个请求建 key 写备份。接 signal + 早退 + 透传 exchangeOAuthCode/completeSignIn；
+  localLogin.authorize 一并补取消检查点。
+- **数组形坏文件排除**：invite codes / header-groups 文件为 [] 时 typeof object 通过，非数字键挂数组属性
+  被 JSON.stringify 丢弃 → 写盘静默丢数据。读侧加 !Array.isArray。
+- **contextOf 过 hasNum**：features.limit.context:true 被 Number 骗成 1（>0 且 ≤10M）→ 上下文 1 token。
+- **daysToNextLevel 按门槛找下一级**：原来按 level+1 找，非连续等级（跳级）落空误报满级。改找门槛 > 天数的第一行。
+- **freeLine level 过 hasNum**：level:null 原来 !== undefined 通过 → 厂商没报等级却谎报凡人。
+
+回归测试 133 → 142 全绿，契约自检全部通过。
+
 ## 1.1.13 — 2026-12-11
 
 第十四轮 fresh-eyes 复审（优先精读 methods/browser-login）：第十三轮代码零回归，无新 P0/P1，补 7 个 P2：

@@ -35,7 +35,8 @@ export function readReferral() {
 
 export function readGroups() {
   const v = readJson(FILE(), {})
-  return v && typeof v === "object" ? v : {}
+  // 排除数组：坏文件为 [] 时 saveGroup 整组会被 JSON.stringify 丢弃（第十五轮 P2）。
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {}
 }
 
 /**

@@ -10,6 +10,7 @@
 // 让用户在模型选择器里一眼看到该先跑哪个。
 
 import { MODELS, modelEntry, BASE } from "./context.mjs"
+import { hasNum } from "./num.mjs"
 import { rateOf } from "./rates.mjs"
 import { isFree, stonesOf, isGiftFirst, GIFT_FIRST_TAG } from "./catalog.mjs"
 
@@ -46,8 +47,12 @@ export function visionOf(m) {
 
 /** 上下文：超过 10M 视为占位值（上游确实返回过 1e11），退回静态表 */
 export function contextOf(m) {
-  const raw = Number(m?.features?.limit?.context)
-  if (Number.isFinite(raw) && raw > 0 && raw <= 10_000_000) return raw
+  // 先过 hasNum：features.limit.context:true 被 Number 骗成 1（>0 且 ≤10M）→ 上下文 1 token（第十五轮 P2）。
+  const raw = m?.features?.limit?.context
+  if (hasNum(raw)) {
+    const n = Number(raw)
+    if (n > 0 && n <= 10_000_000) return n
+  }
   return STATIC_CONTEXT.get(String(m?.id ?? "")) ?? 1_000_000
 }
 

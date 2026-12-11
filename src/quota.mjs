@@ -82,6 +82,13 @@ export function usageWindow(w = {}) {
       // 官方：wallet 窗口不写 used / limit / aside。给了 used 会被当成「占比」而不是余额
       throw new QuotaShapeError(`窗口 "${out.name ?? "?"}": 钱包型（有 balance）不要再给 used —— magpie 会把它当占比读`)
     }
+    // limit 同理被当占比；aside 会让 magpie 整条丢掉钱包窗口（第十五轮 P2，注释明言不写却只拦了 used）。
+    if (out.limit !== undefined) {
+      throw new QuotaShapeError(`窗口 "${out.name ?? "?"}": 钱包型（有 balance）不要再给 limit —— magpie 会把它当占比读`)
+    }
+    if (out.aside === true) {
+      throw new QuotaShapeError(`窗口 "${out.name ?? "?"}": 钱包型（有 balance）不能 aside:true —— magpie 会整条丢掉`)
+    }
   } else {
     // ② used 必填且必须是有限数字：缺了按 0% = 满额算，空号反而排到队首（AGENTS 坑 1）
     if (!hasNum(out.used)) {
@@ -104,7 +111,7 @@ export function usageWindow(w = {}) {
 
   // ④ 数量型窗口：amount 与 limit 必须成对，且 limit > 0
   if (!isWallet && !isAside && (out.amount !== undefined || out.limit !== undefined)) {
-    if (!Number.isFinite(Number(out.amount)) || !Number.isFinite(Number(out.limit)) || Number(out.limit) <= 0) {
+    if (!hasNum(out.amount) || !hasNum(out.limit) || Number(out.limit) <= 0) {
       throw new QuotaShapeError(`窗口 "${out.name ?? "?"}": amount/limit 必须成对且 limit > 0（收到 amount=${out.amount}, limit=${out.limit}）`)
     }
     out.amount = Number(out.amount)
@@ -113,7 +120,7 @@ export function usageWindow(w = {}) {
 
   // ⑤ span 是秒，正整数
   if (out.span !== undefined) {
-    if (!Number.isInteger(Number(out.span)) || Number(out.span) <= 0) {
+    if (!hasNum(out.span) || !Number.isInteger(Number(out.span)) || Number(out.span) <= 0) {
       throw new QuotaShapeError(`窗口 "${out.name ?? "?"}": span 是窗口长度（秒），必须是正整数，收到 ${out.span}`)
     }
     out.span = Number(out.span)

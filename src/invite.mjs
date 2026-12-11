@@ -168,7 +168,8 @@ export function saveInviteChoice(raw) {
 
 export function readAccountCodes() {
   const v = readJson(CODES_FILE(), {})
-  return v && typeof v === "object" ? v : {}
+  // 排除数组：合法 JSON 数组也是 typeof "object"，非数字键挂上去会被 JSON.stringify 丢弃（第十五轮 P2）。
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {}
 }
 
 export function isKnownAccount(uid) {

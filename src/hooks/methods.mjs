@@ -194,7 +194,7 @@ export function makeMethods(c, deps = {}) {
   const {
     isKnown: isKnownNow = (uid) => isKnownAccount(uid),
     readToken: readTokenNow = () => readTrustokenToken(),
-    fetchSelf: fetchSelfNow = (token, uid) => fetchSelf(token, uid),
+    fetchSelf: fetchSelfNow = (token, uid, o) => fetchSelf(token, uid, o),
     copyToClipboard: copyClipboard = copyText,
     launchWindow: launchWindowNow = (url, opts) => launchLoginWindow(url, opts),
   } = deps
@@ -204,14 +204,15 @@ export function makeMethods(c, deps = {}) {
     // 分支、且不过度续期。本机登录拿的是完整账号态（accountToken+apiKey），oauth 形状才自洽（A1）。
     type: "oauth",
     label: `${c.PROVIDER_NAME} 本机登录（读取 AiPy 会话）`,
-    async authorize() {
+    async authorize(_inputs, { signal } = {}) {
       const tok = await readTokenNow()
       if (!tok?.access_token) {
         throw new Error(
           "本机没有 AiPy 登录态：请先在 AiPy Pro 客户端登录要添加的手机号，再回来点「本机登录（读取 AiPy 会话）」；没有客户端就用「手机号登录（弹窗）」。",
         )
       }
-      const self = await fetchSelfNow(tok.access_token, "")
+      throwIfAborted(signal)
+      const self = await fetchSelfNow(tok.access_token, "", { signal })
       const uid = self?.id
       if (!uid) throw new Error("AiPy 会话无效：/api/user/self 没有返回用户")
       const accountId = maskPhone(self?.username) || String(uid)
@@ -220,8 +221,10 @@ export function makeMethods(c, deps = {}) {
           `本机 AiPy 当前登录的是 ${accountId}，这个号已经在 magpie 里了。要添加新号：先在 AiPy Pro 客户端切换账号，或改用「手机号登录（弹窗）」。`,
         )
       }
-      const apiKey = await ensureApiKey(tok.access_token, uid)
+      throwIfAborted(signal)
+      const apiKey = await ensureApiKey(tok.access_token, uid, "magpie", { signal })
       await rollInvite({ accountToken: tok.access_token, uid, accountId }, { roll: false })
+      throwIfAborted(signal)
       const record = {
         type: "success",
         key: apiKey,
@@ -290,20 +293,21 @@ export function makeMethods(c, deps = {}) {
             `没能启动受控浏览器（${reason}）。登录网址已复制到剪贴板：\n${loginUrl}\n\n` +
             `用系统浏览器完成手机号 / 微信登录后，如果地址栏跳到 aipy-pro://oauth?code=...（或提示打开 AiPy Pro），` +
             `把整段网址粘到下面的输入框；拿不到 code 就改用「浏览器登录（微信扫码 / 密码）」。`,
-          async callback(raw) {
+          async callback(raw, { signal } = {}) {
             const t = String(raw || "").trim()
             if (!t) {
               return { type: "failed", error: "没有拿到 code：请改用「浏览器登录（微信扫码 / 密码）」，或装一个 Chrome / Edge 后重试弹窗登录。" }
             }
+            if (signal?.aborted) return { type: "failed", error: "登录已取消" }
             try {
               const code = /^aipy-pro:\/\/oauth\?/i.test(t) ? codeFromLocation(t) : t.replace(/^code[=:]\s*/i, "")
-              const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+              const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI, signal })
               const tok = tokenExpiry(tokenJson)
               removeJson(pkceFile)
               return await completeSignIn(
                 c,
                 { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
-                { group, affCode: inviteCode },
+                { group, affCode: inviteCode, signal },
               )
             } catch (err) {
               return { type: "failed", error: String(err?.message ?? err).slice(0, 500) }
@@ -376,18 +380,19 @@ export function makeMethods(c, deps = {}) {
             `没能启动受控浏览器（${reason}）。登录网址已复制到剪贴板：\n${loginUrl}\n\n` +
             `用系统浏览器完成微信扫码 / 密码 / 手机号登录后，如果地址栏跳到 aipy-pro://oauth?code=...（或提示打开 AiPy Pro），` +
             `把整段网址粘到下面的输入框；拿不到 code 就用「手机号登录（弹窗）」或装一个 Chrome / Edge 再试。`,
-          async callback(raw) {
+          async callback(raw, { signal } = {}) {
             const t = String(raw || "").trim()
             if (!t) return { type: "failed", error: "没有拿到 code：请用「手机号登录（弹窗）」，或装 Chrome / Edge 后重试浏览器登录。" }
+            if (signal?.aborted) return { type: "failed", error: "登录已取消" }
             try {
               const code = /^aipy-pro:\/\/oauth\?/i.test(t) ? codeFromLocation(t) : t.replace(/^code[=:]\s*/i, "")
-              const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI })
+              const tokenJson = await exchangeOAuthCode({ code, verifier, redirectUri: AIPY_REDIRECT_URI, signal })
               const tok = tokenExpiry(tokenJson)
               removeJson(pkceFile)
               return await completeSignIn(
                 c,
                 { access_token: tok.accessToken, refresh_token: tok.refreshToken || tok.accessToken, expires_in: tok.expiresIn },
-                { group, affCode: inviteCode },
+                { group, affCode: inviteCode, signal },
               )
             } catch (err) {
               return { type: "failed", error: String(err?.message ?? err).slice(0, 500) }

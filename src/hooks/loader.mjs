@@ -64,7 +64,7 @@ export function makeLoader(c, deps = {}) {
           const p = fetchImpl(input, { ...init, signal })
           // 超时/取消先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
           // 晚到的 Response body 既不消费也不取消会泄漏流/连接，已 abort 时主动 cancel（第十轮 P2）。
-          p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.() } catch {} } }, () => {})
+          p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.().catch(() => {}) } catch {} } }, () => {})
           try {
             const racers = [p, timeout, aborted].filter(Boolean)
             return await (racers.length > 1 ? Promise.race(racers) : p)

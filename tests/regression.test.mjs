@@ -9,7 +9,7 @@ import { test, after } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, utimesSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, dirname } from "node:path"
+import { join, dirname, basename } from "node:path"
 import { spawnSync } from "node:child_process"
 import { pathToFileURL } from "node:url"
 
@@ -27,9 +27,11 @@ import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin, hasSettling, 
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureApiKey } from "../src/api.mjs"
-import { mergeModels, offlineCatalog } from "../src/models.mjs"
+import { mergeModels, offlineCatalog, contextOf } from "../src/models.mjs"
 import { loadActivities, loadPricing, loadLevels } from "../src/catalog.mjs"
-import { levelText } from "../src/activities.mjs"
+import { levelText, daysToNextLevel } from "../src/activities.mjs"
+import { freeLine } from "../src/hooks/usage.mjs"
+import { readAccountCodes } from "../src/invite.mjs"
 import { fetchOAuthCode, exchangeOAuthCode, codeFromLocation } from "../src/oauth.mjs"
 import { usageWindow, QuotaShapeError } from "../src/quota.mjs"
 import { saveGroup, defaultGroup, readGroups } from "../src/header-groups.mjs"
@@ -1381,4 +1383,114 @@ test("codeFromLocation：大写 AIPY-PRO://OAUTH 也取 code（与粘贴回退�
   assert.equal(codeFromLocation("AIPY-PRO://OAUTH?code=abc123&site=cn"), "abc123")
   assert.equal(codeFromLocation("aipy-pro://oauth?code=xyz"), "xyz")
   assert.throws(() => codeFromLocation("https://evil.com?code=x"), /不是 aipy-pro/)
+})
+
+// ── 第十五轮（1.1.14）─────────────────────────────────────────────────────
+
+test("fileOf：account 含 Windows 非法字符（掩码手机号 *）被 sanitize，PKCE 能落盘（第十五轮 P1）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const f = fileOf("oauth-pkce", { siteId: "aipy", account: "138****0000" })
+    assert.ok(!/[<>:"/\\|?*]/.test(basename(f)), "文件名不得含 Windows 非法字符")
+    assert.equal(writeJson(f, { verifier: "v", challenge: "c" }), true, "旧代码 * 非法 → writeJson 恒 false")
+    assert.equal(readJson(f, null).verifier, "v", "verifier 必须能落盘读回")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("usageWindow：amount/limit/span 坏值构造即抛（hasNum 同族补齐）（第十五轮 P2）", () => {
+  assert.throws(() => usageWindow({ name: "n", used: 0, amount: null, limit: 100 }), QuotaShapeError)
+  assert.throws(() => usageWindow({ name: "n", used: 0, amount: 10, limit: true }), QuotaShapeError)
+  assert.throws(() => usageWindow({ name: "n", used: 0, amount: false, limit: 100 }), QuotaShapeError)
+  assert.throws(() => usageWindow({ name: "n", used: 0, span: [18000] }), QuotaShapeError)
+  assert.equal(usageWindow({ name: "n", used: 0, amount: 10, limit: 100 }).limit, 100, "正常成对仍合法")
+  assert.equal(usageWindow({ name: "n", used: 0, span: 18000 }).span, 18000)
+})
+
+test("usageWindow：钱包型给 limit / aside 也抛（注释明言不写却只拦了 used）（第十五轮 P2）", () => {
+  assert.throws(() => usageWindow({ name: "w", balance: 5, limit: 100 }), QuotaShapeError)
+  assert.throws(() => usageWindow({ name: "w", balance: 5, aside: true }), QuotaShapeError)
+  assert.equal(usageWindow({ name: "w", balance: 5 }).balance, 5, "纯钱包仍合法")
+})
+
+test("readGroups / readAccountCodes：数组形坏文件被排除，不当对象收（第十五轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const dir = join(home, ".cache", "magpie")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "trustoken-header-groups.json"), "[]")
+    writeFileSync(join(dir, "trustoken-invite-codes.json"), "[]")
+    assert.deepEqual(readGroups(), {}, "数组坏文件 → 空对象，saveGroup 才不会整组丢失")
+    assert.deepEqual(readAccountCodes(), {}, "数组坏文件 → 空对象")
+    saveGroup({ uid: "999", accountId: "a9" })
+    assert.equal(readGroups().accounts["999"].uid, "999", "排除数组后 saveGroup 正常落盘")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("contextOf：features.limit.context:true 不被 Number 骗成 1 token（第十五轮 P2）", () => {
+  assert.notEqual(contextOf({ id: "x", features: { limit: { context: true } } }), 1, "true → 1 是错的")
+  assert.equal(contextOf({ id: "x", features: { limit: { context: true } } }), 1_000_000, "坏值退静态默认")
+  assert.equal(contextOf({ id: "x", features: { limit: { context: 128_000 } } }), 128_000, "真数字仍取")
+})
+
+test("daysToNextLevel / levelText：非连续等级（跳级）不误报满级（第十五轮 P2）", () => {
+  const rows = [{ level: 0, threshold: 0 }, { level: 2, threshold: 300 }]
+  assert.equal(daysToNextLevel(10, rows), 290, "lv2 尚在，差 290 天，不是 null")
+  const txt = levelText(10, rows)
+  assert.ok(!/已满级/.test(txt), "跳级不能谎报满级")
+  assert.match(txt, /还差 290 天/)
+  assert.equal(daysToNextLevel(300, rows), null, "门槛都过了才满级")
+})
+
+test("freeLine：level:null 不谎报凡人（hasNum 守卫）（第十五轮 P2）", () => {
+  const line = freeLine({ checkedIn: true, cycleDay: 5, level: null, tasks: [] })
+  assert.ok(!/凡人/.test(line), "厂商没报等级（null）不能谎报凡人")
+  assert.match(line, /今日已签/)
+  assert.match(freeLine({ checkedIn: false, cycleDay: 5, level: 0, tasks: [] }), /凡人/, "真 0 级仍显示凡人")
+})
+
+test("makeLoader：晚到 errored body 的 cancel 拒绝被吞，不触发 unhandledRejection（第十五轮 P2）", async () => {
+  const seen = []
+  const onUnhandled = (e) => seen.push(String(e?.message ?? e))
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    let resolveLate
+    const late = new Promise((r) => { resolveLate = r })
+    const loader = makeLoader(ctx, { ttfbMs: 20, fetchImpl: () => late })
+    const l = await loader(async () => ({ key: "k" }))
+    const res = await l.fetch("http://x/v1/chat/completions", { method: "POST", body: "{}" })
+    assert.equal(res.status, 504)
+    const stream = new ReadableStream({ start(c) { c.error(new Error("late-boom")) } })
+    resolveLate(new Response(stream, { status: 200 }))
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(seen.filter((s) => s.includes("late-boom")).length, 0, "errored body cancel 的拒绝必须被吞")
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled)
+  }
+})
+
+test("手机号登录粘贴回退：callback 接 {signal}，已取消零网络返回 failed（第十五轮 P2）", async () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  const calls = []
+  configureFetch(async (url) => { calls.push(String(url)); return jsonRes(200, { success: true, data: {} }) })
+  try {
+    const methods = makeMethods(ctx, { launchWindow: async () => { throw new Error("no browser") } })
+    const auth = await methods[1].authorize({ phone: "13800138000" })
+    assert.equal(auth.opened, false, "浏览器起不来 → 粘贴回退")
+    const out = await auth.callback("aipy-pro://oauth?code=abc", { signal: AbortSignal.abort() })
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /登录已取消/)
+    assert.equal(calls.length, 0, "取消后粘贴回退也不能发任何请求（旧代码发 4 个）")
+  } finally {
+    process.env.USERPROFILE = old
+  }
 })

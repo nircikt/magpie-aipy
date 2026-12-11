@@ -131,13 +131,16 @@ export function levelOf(day, thresholds) {
   return cur
 }
 
-/** 到下一级还差几天；已满级返回 null */
+/** 到下一级还差几天；已满级返回 null。按「门槛 > 当前天数的第一行」找下一级，
+ *  非连续等级（跳级）也不误报满级（第十五轮 P2，原来按 level+1 找，跳级即落空）。 */
 export function daysToNextLevel(day, thresholds) {
   const rows = Array.isArray(thresholds) && thresholds.length ? thresholds : []
-  const cur = levelOf(day, rows)
-  const next = rows.find((r) => r.level === cur.level + 1)
+  const d = num(day)
+  const next = rows
+    .filter((r) => num(r.threshold) > d)
+    .sort((a, b) => num(a.threshold) - num(b.threshold))[0]
   if (!next) return null
-  return Math.max(0, next.threshold - num(day))
+  return Math.max(0, num(next.threshold) - d)
 }
 
 /** `筑基（已签 63 天，距金丹还差 237 天）` */
@@ -148,5 +151,9 @@ export function levelText(day, thresholds) {
   if (!Array.isArray(thresholds) || thresholds.length === 0) return `${name}（已签 ${num(day)} 天）`
   const gap = daysToNextLevel(day, thresholds)
   if (gap === null) return `${name}（已签 ${num(day)} 天，已满级）`
-  return `${name}（已签 ${num(day)} 天，距${levelName(cur.level + 1)}还差 ${gap} 天）`
+  const d = num(day)
+  const next = thresholds
+    .filter((r) => num(r.threshold) > d)
+    .sort((a, b) => num(a.threshold) - num(b.threshold))[0]
+  return `${name}（已签 ${num(day)} 天，距${levelName(next.level)}还差 ${gap} 天）`
 }

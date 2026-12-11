@@ -61,7 +61,7 @@ function walletWindow({ stones, used, sourceNote = "", extra = "" }) {
  */
 export function freeLine({ checkedIn, cycleDay, level, tasks }) {
   const parts = []
-  if (level !== undefined) parts.push(levelName(level))
+  if (hasNum(level)) parts.push(levelName(level))
   if (Number.isFinite(Number(cycleDay)) && Number(cycleDay) > 0) parts.push(`已签 ${cycleDay} 天`)
   parts.push(checkedIn ? "今日已签" : "今日未签")
   const claimable = (tasks ?? []).filter((t) => t?.status === "claimable").length
