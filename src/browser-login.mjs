@@ -6,7 +6,7 @@
 // **不拦截 aipy-pro:// 导航**（文档 5.1：自定义协议不经过网络栈，CDP 收不到），
 // 拿 code 的事交给 src/oauth.mjs 在 node 里补签。
 //
-// 流程与判据见 docs/internals.md 第十四节。
+// 流程与判据见下方头注各节与 src/hooks/methods.mjs 的三道门说明。
 //
 // ⚠ UA 必须**在请求层**覆盖（启动参数只覆盖导航请求；页面里的 XHR/fetch 可能带浏览器自己的 UA，
 //   或被页面自己的 fetch 头覆盖）。这里三层一起上：

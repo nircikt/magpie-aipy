@@ -12,7 +12,8 @@
 // 不要在别处再拼一份，更不要写成 `magpie-*` 形态：上游网关按 `<product>/<version>`
 // 认第三方客户端，命中即 403。
 
-/** AiPy Pro 客户端版本；与官方客户端同款，改它要连同 docs/internals.md 的基线一起改 */
+/** AiPy Pro 客户端版本；与官方客户端同款。改它前先实测注册链仍认这个版本
+ *  （服务端只认 UA 里的 aipy-pro/*；基线与判据记录在本文件头注和 browser-login.mjs 头注） */
 export const AIPY_APP_VERSION = "2.1.1"
 
 /**

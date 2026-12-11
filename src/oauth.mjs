@@ -9,7 +9,8 @@
 // 这样登录页里手机号 / 微信 / 密码三种方式都能用，滑块验证也在网页里由用户过，
 // 插件不需要自己实现滑块，也不需要短信接口。
 //
-// 2026-10-30 起另有一条「注册」链路（见 docs/internals.md 十四）：
+// 2026-10-30 起另有一条「注册」链路（流程判据见 src/browser-login.mjs 头注
+// 与 src/hooks/methods.mjs 的三道门注释）：
 //   受控 Chromium（AiPy UA）→ 用户在原页面注册 → 拷 session cookie → node 补签 code → 换 token。
 //   authorizeUrlFor / fetchOAuthCode / codeFromLocation / tokenExpiry 就是给那条链路用的纯函数。
 

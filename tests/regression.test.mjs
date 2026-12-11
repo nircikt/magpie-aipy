@@ -1908,3 +1908,46 @@ test("README：四种登录（含从备份恢复）且无 FFFD；邀请奖励与
   assert.ok(doc.includes("1,000 灵石 / 人"), "邀请人奖励实测 quota_for_inviter=5,000,000=1000 灵石，不是 500")
   assert.equal([...doc].filter((c) => c === "\uFFFD").length, 0, "README 不得含替换符")
 })
+
+// ── 第二十七轮：站点实名认证门槛（phone_bound）─────────────────────────
+test("isPhoneBindGate：按被拒原话识别实名门槛，瞬时失败不误判", async () => {
+  const { isPhoneBindGate } = await import("../src/hooks/checkin.mjs")
+  assert.equal(isPhoneBindGate("根据相关实名认证规则，请先绑定手机号，绑定手机号后才可领取奖励"), true)
+  assert.equal(isPhoneBindGate("请先绑定手机号"), true)
+  assert.equal(isPhoneBindGate("实名认证未通过"), true)
+  assert.equal(isPhoneBindGate("操作过于频繁，请稍后再试"), false)
+  assert.equal(isPhoneBindGate("access token 无效"), false)
+  assert.equal(isPhoneBindGate(""), false)
+  assert.equal(isPhoneBindGate(null), false)
+  assert.equal(isPhoneBindGate(undefined), false)
+})
+test("freeLine：phone_bound=false 时不再谎报「N 个任务奖励可领」，改说门槛", async () => {
+  const { freeLine } = await import("../src/hooks/usage.mjs")
+  const gated = freeLine({ checkedIn: false, cycleDay: 0, level: 0, tasks: [{ status: "claimable" }, { status: "claimable" }], phoneBound: false })
+  assert.match(gated, /需绑定手机号才可领奖励/)
+  assert.ok(!gated.includes("任务奖励可领"), "门槛下「可领」是误导")
+  const normal = freeLine({ checkedIn: false, cycleDay: 0, level: 0, tasks: [{ status: "claimable" }], phoneBound: true })
+  assert.match(normal, /1 个任务奖励可领/)
+  const legacy = freeLine({ checkedIn: false, cycleDay: 0, level: 0, tasks: [{ status: "claimable" }] })
+  assert.match(legacy, /1 个任务奖励可领/, "字段缺省（旧响应）行为不变")
+})
+test("checkin 钩子：实名门槛接线完整（状态预检 / POST 兜底 / 停领 / 跳过补任务 / ineligible+until）", async () => {
+  const src = readFileSync(new URL("../src/hooks/checkin.mjs", import.meta.url), "utf8")
+  assert.match(src, /st\?\.phone_bound === false/, "状态表预检，不发注定被拒的 POST")
+  assert.ok((src.match(/isPhoneBindGate\(r\?\.message\)/g) || []).length >= 2, "签到与领奖两条 POST 失败都要兜底识别")
+  assert.match(src, /if \(phoneBind\) break/, "门槛确认后停止剩余领取")
+  assert.match(src, /\(gaps\.length \|\| hasSettling\(tasks\)\) && !phoneBind/, "门槛下跳过补任务与 settle")
+  assert.match(src, /phoneBind \? "ineligible"/, "outcome 矩阵：账号状态门槛 → ineligible")
+  assert.match(src, /captcha \|\| phoneBind \|\| !windowOpen \? nextBeijing8\(\)/, "until 次日再试")
+  const daily = readFileSync(new URL("../scripts/daily.mjs", import.meta.url), "utf8")
+  assert.match(daily, /st\?\.phone_bound === false/, "daily 脚本同口径预检")
+  assert.match(daily, /isPhoneBindGate\(r\?\.message\)/, "daily 领取失败同口径分类")
+})
+test("文档死链清除：仓库不再引用不存在的 docs/internals.md；NOTICE 四条入口", async () => {
+  for (const f of ["src/ua.mjs", "src/oauth.mjs", "src/browser-login.mjs"]) {
+    const t = readFileSync(new URL("../" + f, import.meta.url), "utf8")
+    assert.ok(!t.includes("docs/internals.md"), f + " 不得引用仓库里不存在的文档")
+  }
+  const notice = readFileSync(new URL("../NOTICE.md", import.meta.url), "utf8")
+  assert.ok(notice.includes("恒定四条入口集合"), "NOTICE 与四种登录同步")
+})

@@ -68,13 +68,17 @@ function walletWindow({ stones, used, sourceNote = "", extra = "" }) {
  * 三个来源：签到（基准 500,000 quota = 100 灵石，等级与里程碑叠加）、
  * 每日任务（50 / 150 灵石）、活动（活动页单独报名）。
  */
-export function freeLine({ checkedIn, cycleDay, level, tasks }) {
+export function freeLine({ checkedIn, cycleDay, level, tasks, phoneBound }) {
   const parts = []
   if (hasNum(level)) parts.push(levelName(level))
   if (hasNum(cycleDay) && Number(cycleDay) > 0) parts.push(`已签 ${Number(cycleDay)} 天`)
   parts.push(checkedIn ? "今日已签" : "今日未签")
   const claimable = (tasks ?? []).filter((t) => t?.status === "claimable").length
-  if (claimable > 0) parts.push(`${claimable} 个任务奖励可领`)
+  if (phoneBound === false) {
+    // 站点实名认证新规（2026-12-11 实测）：未绑手机号的号签到/领奖全被拒。
+    // 这时「N 个任务奖励可领」是误导（领不了），改说门槛本身。
+    parts.push("需绑定手机号才可领奖励")
+  } else if (claimable > 0) parts.push(`${claimable} 个任务奖励可领`)
   return parts.filter(Boolean).join(" · ")
 }
 
@@ -149,6 +153,7 @@ export function makeUsage(c, deps = {}) {
                 cycleDay: st.cycle_day,
                 level: st.user_level,
                 tasks,
+                phoneBound: st.phone_bound,
               })
               if (st.frozen) extra = " · 签到奖励已冻结（完成 AI 任务解锁）"
               if (st.need_captcha_today) extra += " · 今日签到需图形验证，请在网页签到"

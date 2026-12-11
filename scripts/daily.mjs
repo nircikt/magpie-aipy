@@ -13,6 +13,7 @@
 //   验证码只在网页可解，活动要提交内容 —— 它们该由你本人做。
 
 import { checkinStatus, doCheckin, dailyTaskStatus, claimDailyTask, fetchSelf } from "../src/api.mjs"
+import { isPhoneBindGate } from "../src/hooks/checkin.mjs"
 import { QUOTA_PER_STONE, CHECKIN_WINDOW, PROVIDER_NAME } from "../src/context.mjs"
 import { readTrustokenToken } from "../src/aipy-local.mjs"
 import { loadActivities, loadLevels } from "../src/catalog.mjs"
@@ -78,6 +79,9 @@ async function main() {
     console.log("签到：今天已签（本轮第 %d 天）", Number(st?.cycle_day || 0))
   } else if (st?.need_captcha_today) {
     console.log("签到：今天需要图形验证 —— 请到 trustoken.cn 控制台手动签一次（脚本不代解验证）")
+  } else if (st?.phone_bound === false) {
+    // 实名认证新规（2026-12-11 实测）：没绑手机号的号签到/领奖全被拒，如实报门槛，不发注定被拒的 POST
+    console.log("签到：需先绑定手机号（站点实名认证新规）—— 请到 trustoken.cn 控制台或 AiPy 客户端绑定后再领")
   } else {
     const hour = beijingHour()
     const open = hour >= CHECKIN_WINDOW.startHour && hour < CHECKIN_WINDOW.endHour
@@ -120,7 +124,10 @@ async function main() {
       continue
     }
     if (r?.success) console.log(`任务：${t.title} +${stones(r?.data?.reward)} 灵石`)
-    else {
+    else if (isPhoneBindGate(r?.message)) {
+      // 实名门槛是账号状态问题（与验证码同类）：如实报、不算脚本失败
+      console.log(`任务：${t.title} 领取需先绑定手机号（站点实名认证新规）`)
+    } else {
       console.log(`任务：${t.title} 领取失败 —— ${r?.message || "未知原因"}`)
       bad++
     }

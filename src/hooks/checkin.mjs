@@ -187,6 +187,13 @@ export function taskFailWhy(r) {
   return m ? m[1].slice(0, 120) : "上游业务错误（HTTP 200 信封）"
 }
 
+/** 站点实名认证门槛（2026-12-11 实测）：签到/领奖被拒原话
+ *  「根据相关实名认证规则，请先绑定手机号，绑定手机号后才可领取奖励」。
+ *  这是账号状态门槛而非瞬时失败：当天重试不会好，报 ineligible + 次日再试，不空转 POST。 */
+export function isPhoneBindGate(msg) {
+  return /绑定手机号|实名认证/.test(String(msg ?? ""))
+}
+
 /** 下一个北京时间 08:00 的 epoch ms（签到窗口开门 / captcha 次日重试的 until） */
 export function nextBeijing8(now = Date.now()) {
   const bj = new Date(now + 8 * 3600_000)
@@ -215,6 +222,7 @@ export function makeCheckin(c) {
     let claimed = false
     let windowOpen = true
     let captcha = false
+    let phoneBind = false
     let checkinFailed = false
 
     try {
@@ -241,6 +249,11 @@ export function makeCheckin(c) {
         // 验证码只在网页端可解；插件不去猜、不去爆破，如实说清楚该去哪签
         captcha = true
         parts.push("今日签到需要图形验证：请在 trustoken.cn 控制台签到一次（插件不代解验证）")
+      } else if (st?.phone_bound === false) {
+        // 实名认证新规（2026-12-11 实测 phone_bound:false 时签到/领奖全被拒）：
+        // 状态表已直说没绑手机号，不必再发注定被拒的 POST；如实报门槛，次日再试。
+        phoneBind = true
+        parts.push("签到与任务奖励需先绑定手机号（站点实名认证新规）：请到 trustoken.cn 控制台或 AiPy 客户端绑定后再领；插件不代办实名")
       } else {
         const hour = beijingHour()
         if (hour < CHECKIN_WINDOW.startHour || hour >= CHECKIN_WINDOW.endHour) {
@@ -267,6 +280,10 @@ export function makeCheckin(c) {
                   : `签到成功，奖励已冻结：完成 ${need || "剩余"} 个 AI 任务即可解锁`,
               )
             }
+          } else if (isPhoneBindGate(r?.message)) {
+            // 状态表没给 phone_bound 字段时的兜底：按被拒原话识别实名门槛
+            phoneBind = true
+            parts.push("签到需先绑定手机号（站点实名认证新规）：请到 trustoken.cn 控制台或 AiPy 客户端绑定；插件不代办实名")
           } else {
             checkinFailed = true
             parts.push(`签到未成功：${r?.message || "未知原因"}`)
@@ -282,6 +299,7 @@ export function makeCheckin(c) {
       let tasks = await dailyTaskStatus(token, uid, { signal })
       for (const t of tasks) {
         if (t.status !== "claimable") continue
+        if (phoneBind) break // 实名门槛已确认：剩余领取注定被拒，不再空发 POST
         let r
         try {
           r = await claimDailyTask(token, uid, t.task_type, { signal })
@@ -300,6 +318,9 @@ export function makeCheckin(c) {
           credit += s
           claimed = true
           parts.push(`${t.title} 领取 +${s} 灵石`)
+        } else if (isPhoneBindGate(r?.message)) {
+          phoneBind = true
+          parts.push(`${t.title} 领取需先绑定手机号（站点实名认证新规）`)
         } else {
           // 领取失败不能静默：任务全 claimable/claimed（无 gap）时③整块跳过、settle 不跑，
           // 若不置 checkinFailed，outcome 落 done → 宿主当天不再重试、claimable 奖励跨天重置丢失
@@ -320,7 +341,8 @@ export function makeCheckin(c) {
       const gaps = taskGaps(tasks)
       // 进度满但未结算也要进 settle 等领奖：否则整块跳过 → outcome done → 晚到奖励孤儿化
       // （第十轮 P1：第九轮只在 settle 内部加闸，没接住「进不了 settle」这条路）。
-      if (gaps.length || hasSettling(tasks)) {
+      // 实名门槛下补任务/等结算都没有意义（领不了），整块跳过省 token 与 2 分钟轮询
+      if ((gaps.length || hasSettling(tasks)) && !phoneBind) {
         const need = gaps.length ? Math.max(...gaps.map((t) => Number(t.target) - Number(t.progress))) : 0
         // 状态文件按 provider + uid 隔离；uid 缺失时不落盘（避免多账号共享 stalled 标记）
         const stateFile = uid ? fileOf("aipy-daily", { siteId: c.PROVIDER, account: uid }) : null
@@ -460,14 +482,16 @@ export function makeCheckin(c) {
       }
 
       // outcome 矩阵（skill §P1.2 ⑥）：领到→claimed；需验证码→captcha；
+      // 实名门槛→ineligible（账号状态问题，当天重试无益，until 次日再试）；
       // 签到 POST 失败→failed；窗口外→ineligible；其余（已签/冻结但成功）→done。
       // 绝不把「需验证码 / 签到失败」谎报成 done（done 让宿主当天不再重试，用户永久错过）。
       const outcome = claimed ? "claimed"
         : captcha ? "captcha"
+        : phoneBind ? "ineligible"
         : checkinFailed ? "failed"
         : !windowOpen ? "ineligible"
         : "done"
-      const until = captcha || !windowOpen ? nextBeijing8() : undefined
+      const until = captcha || phoneBind || !windowOpen ? nextBeijing8() : undefined
       return {
         outcome,
         credit: credit || undefined,
@@ -495,6 +519,9 @@ export function makeCheckin(c) {
       }
       if (captcha) {
         return { outcome: "captcha", message: parts.join("；"), until: nextBeijing8() }
+      }
+      if (phoneBind) {
+        return { outcome: "ineligible", message: parts.join("；"), until: nextBeijing8() }
       }
       // 没领到：报 failed 让宿主当天重试（重试会看到已签并把晚到账的奖励领掉），
       // 但保留已累计的 parts，用户能看到签到本身已成功。
