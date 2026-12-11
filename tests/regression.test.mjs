@@ -16,7 +16,8 @@ import { pathToFileURL } from "node:url"
 import { classifyRefusal, classifyMessage, readBodyText, bodyTimeoutResponse, rewriteRefusal } from "../src/status.mjs"
 import { normalizeUpstream, wrapSseWatchdog, IDLE_MS } from "../src/relay.mjs"
 import { pricingIndex } from "../src/pricing.mjs"
-import { makeUsage } from "../src/hooks/usage.mjs"
+import { makeUsage, usageErrorText } from "../src/hooks/usage.mjs"
+import { _internal as indexInternal } from "../index.mjs"
 import { makeModels } from "../src/hooks/models.mjs"
 import { makeRefresh } from "../src/hooks/refresh.mjs"
 import { makeLoader } from "../src/hooks/loader.mjs"
@@ -1782,4 +1783,36 @@ test("config 默认路径同步读缓存，不发起联网（旧代码 await loa
   await makeConfig(ctx)(cfg)
   assert.ok(Date.now() - started < 200, "config 必须瞬时完成，不等待网络")
   assert.ok(Object.keys(cfg.provider.aipy.models).length > 0)
+})
+
+// ── 第二十轮：可完善功能（tools + actions + 文案 + same） ──────────────
+test("usageErrorText：已知错误类转中文指引且保留原文", () => {
+  assert.match(usageErrorText(new Error("ETIMEDOUT")), /超时.*ETIMEDOUT/)
+  assert.match(usageErrorText(new Error("fetch failed")), /网络.*fetch failed/)
+  assert.match(usageErrorText(new Error("429 too many requests")), /限流.*429/)
+  assert.equal(usageErrorText(new Error("weird upstream text")), "weird upstream text")
+})
+test("usage actions：只在 cardActions=true 时声明，恰 1 个 https URL 动作", async () => {
+  const deps = { fetchSelf: async () => ({ quota: 10000 }), fetchCheckin: async () => ({}), fetchTasks: async () => [], loadLevels: async () => [] }
+  const on = await makeUsage(ctx, { ...deps, cardActions: true })(async () => ({ type: "oauth", accountToken: "tok", uid: 1 }))
+  assert.equal(on.actions.length, 1)
+  assert.equal(on.actions[0].id, "open_checkin")
+  assert.ok(on.actions[0].url.startsWith("https://"))
+  const off = await makeUsage(ctx, { ...deps })(async () => ({ type: "oauth", accountToken: "tok2", uid: 2 }))
+  assert.equal(off.actions, undefined)
+})
+test("auth.same()：按 uid/accountId/key 去重，空值不算同号", async () => {
+  const plugin = await indexInternal.buildPlugin(ctx)({}, {})
+  assert.equal(plugin.auth.same({ uid: 1 }, { uid: "1" }), true)
+  assert.equal(plugin.auth.same({ accountId: "wechat_x" }, { accountId: "wechat_x", uid: 9 }), true)
+  assert.equal(plugin.auth.same({ key: "sk-a" }, { key: "sk-a" }), true)
+  assert.equal(plugin.auth.same({ uid: 1 }, { uid: 2 }), false)
+  assert.equal(plugin.auth.same({}, {}), false)
+})
+test("api 四个原死接口接受 opts.signal（tools 55s 限时透传）", async () => {
+  const src = readFileSync(new URL("../src/api.mjs", import.meta.url), "utf8")
+  for (const name of ["fetchSiteStatus", "fetchRegisterReward", "fetchInvitations", "submitActivityApplication"]) {
+    const line = src.split("\n").find((l) => l.startsWith(`export async function ${name}(`))
+    assert.ok(line && /opts = \{\}/.test(line), `${name} must accept opts`)
+  }
 })

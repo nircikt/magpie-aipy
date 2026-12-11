@@ -53,6 +53,15 @@ function buildPlugin(c) {
         icon: c.ICON,
         maxConcurrency: 4,
         refreshLead: REFRESH_LEAD_MS,
+        // 同账号判重（契约 §P4 私有字段）：按 uid / accountId / key 三者任一相同即视为同号，
+        // 让宿主静默合并而不是弹「已在 magpie 里」的错误。只读、不改任何凭据。
+        same(a, b) {
+          const ids = (x) => [x?.uid, x?.accountId, x?.key, x?.access]
+            .filter((v) => v !== undefined && v !== null && String(v).trim() !== "")
+            .map((v) => String(v).trim())
+          const aa = ids(a), bb = ids(b)
+          return aa.some((v) => bb.includes(v))
+        },
 
         // 供应商编辑器里的「插件选项」：magpie 的 PluginOptions 只支持布尔开关。
         options: [
@@ -78,7 +87,7 @@ function buildPlugin(c) {
         },
         refresh: makeRefresh(c),
         loader: makeLoader(c, { fetchImpl }),
-        usage: makeUsage(c),
+        usage: makeUsage(c, { cardActions: input?.magpie?.cardActions === true }),
         checkin: makeCheckin(c),
       },
 

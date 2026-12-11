@@ -1,7 +1,11 @@
-# 更新记录
+## 1.1.20
 
-格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
-
+- 新增独立 tools 插件包 `tools/`：5 个工具（quota/site_status/register_reward/invitations/activities），凭据读 magpie 已登录 aipy 账号，全部透传 ctx.abort（55s 限时），results 不回显 token。
+- 打通 4 个原死接口（fetchSiteStatus/fetchRegisterReward/fetchInvitations/submitActivityApplication）：补 opts.signal 透传，经 tools 暴露为可见功能。
+- auth.same()：按 uid/accountId/key 任一相同判同号，供宿主静默去重。
+- usage.actions：宿主 cardActions=true 时声明 1 个 HTTPS 动作「去爱派签到」，不代签到。
+- usageErrorText：超时/网络/令牌/限流四类已知错误转中文指引并保留原文。
+- 回归 167/167 + tools 5/5 + scripts/check.mjs 全绿。
 ## 1.1.19 (2026-12-11) — 全面自检：模型字段真实性 + 效率并行化
 - 修复：移除静态表中 3 个已下架 id（kimi/kimi-k3、hy3、hy4-preview，不在 70 行公开价格表）
 - 修复：limit.output 不再编造 Math.min(384000, context)，改为实查 features.limit.output（bad value 退保守公式）

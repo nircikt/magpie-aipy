@@ -1,6 +1,6 @@
 {
   "name": "magpie-aipy",
-  "version": "1.1.19",
+  "version": "1.1.20",
   "description": "爱派 AiPy（Trustoken）for magpie —— 本机 / 手机号弹窗 / 浏览器登录 / 备份恢复四种入口，实时模型目录与单价、免费模型标记、灵石余额、自动签到、每日任务、活动中心与会员等级。",
   "type": "module",
   "main": "./index.mjs",
@@ -57,4 +57,3 @@
     "check": "node scripts/check.mjs"
   }
 }
-

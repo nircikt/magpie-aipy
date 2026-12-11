@@ -238,8 +238,8 @@ async function publicGet(path, timeout = TIMEOUT.short, signal) {
 }
 
 /** 站点配置：quota_per_unit、签到/任务开关、注册奖励、邀请奖励… */
-export async function fetchSiteStatus() {
-  const body = await publicGet("/api/status")
+export async function fetchSiteStatus(opts = {}) {
+  const body = await publicGet("/api/status", TIMEOUT.short, opts.signal)
   return body?.data ?? {}
 }
 
@@ -262,20 +262,20 @@ export async function fetchLevelBenefits() {
 }
 
 /** 新号注册奖励（`{amount, amount_text, quota}`），展示用，不接受任何身份 */
-export async function fetchRegisterReward() {
-  const body = await publicGet("/api/user/register/reward")
+export async function fetchRegisterReward(opts = {}) {
+  const body = await publicGet("/api/user/register/reward", TIMEOUT.short, opts.signal)
   return body?.data ?? {}
 }
 
 /** 我的邀请统计（pending = 待结算人数）；需要登录 */
-export async function fetchInvitations(token, uid) {
-  const body = await webGet("/api/inviter/invitations/summary", token, uid)
+export async function fetchInvitations(token, uid, opts = {}) {
+  const body = await webGet("/api/inviter/invitations/summary", token, uid, opts.signal)
   return body?.data ?? {}
 }
 
 /** 提交活动申请（`content` ≤ 3000 字，前端上限 3000，服务端再校验） */
-export async function submitActivityApplication(token, uid, { activity_id, content }) {
-  return webPostSoft("/api/activity/application", token, uid, { activity_id, content })
+export async function submitActivityApplication(token, uid, { activity_id, content }, opts = {}) {
+  return webPostSoft("/api/activity/application", token, uid, { activity_id, content }, opts.signal)
 }
 
 

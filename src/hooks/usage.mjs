@@ -41,7 +41,14 @@ const fpOf = (token, apiKey) =>
  */
 export function usageErrorText(e) {
   if (isAccountLoginDead(e)) return LOGIN_DEAD_HINT
-  return String(e?.message ?? e).slice(0, 300)
+  const raw = String(e?.message ?? e).slice(0, 300)
+  // 人话化：已知错误类给中文动作指引，但要附上原文明细（排障用），不吞原文（第十八轮同类）。
+  const lower = raw.toLowerCase()
+  if (/timeout|timed?\s*out|etimedout/.test(lower)) return `上游接口超时，请稍后刷新重试（${raw}）`
+  if (/enotfound|eai_again|getaddrinfo|network|fetch failed|econnreset|socket/.test(lower)) return `网络连不上爱派接口，请检查网络/代理后重试（${raw}）`
+  if (/invalid|unauthor|401|token/.test(lower)) return `账号令牌可能已失效，请重新登录爱派账号（${raw}）`
+  if (/rate.?limit|429|too many requests/.test(lower)) return `爱派接口限流，请稍后再试（${raw}）`
+  return raw
 }
 
 /** 钱包窗口：余额 + 累计消耗（display 只是文字，不参与排序） */
@@ -70,6 +77,13 @@ export function freeLine({ checkedIn, cycleDay, level, tasks }) {
 }
 
 export function makeUsage(c, deps = {}) {
+  // 卡片按钮只在宿主明确声明支持时才给出（契约 §P4.3：magpie?.cardActions===true）。
+  // 声明了却没有 action() handler = 死按钮，所以这里给的是 HTTPS URL 型动作（宿主直接打开，
+  // 不走 handler），不引入不可执行的假按钮。
+  const actions = deps.cardActions === true
+    ? [{ id: "open_checkin", label: "去爱派签到", confirm: "将打开爱派官网签到页（浏览器），不会代为签到或领取验证码。", url: `${c.WEB}/activity-center` }]
+    : undefined
+  const withActions = (u) => (actions ? { ...u, actions } : u)
   // 依赖可注入：离线测试不该打真上游
   const readSelf = deps.fetchSelf ?? ((token, uid, o) => fetchSelf(token, uid, o))
   const readBilling = deps.fetchBilling ?? ((apiKey, o) => fetchBillingBalance(apiKey, o))
@@ -145,10 +159,10 @@ export function makeUsage(c, deps = {}) {
           }
 
           const plan = [stones > 0 ? "灵石制" : "已耗尽", badge].filter(Boolean).join(" · ")
-          return buildUsage({
+          return withActions(buildUsage({
             plan: plan.slice(0, 120),
             windows: [walletWindow({ stones, used, extra })],
-          })
+          }))
         }
         loginError = new Error("账号接口未返回 quota 字段")
       } catch (e) {
@@ -162,7 +176,7 @@ export function makeUsage(c, deps = {}) {
         const b = await readBilling(apiKey, { signal })
         const dead = isAccountLoginDead(loginError)
         const plan = `${b.stones > 0 ? "灵石制" : "已耗尽"}${dead ? " · 无法签到" : ""}`
-        return buildUsage({
+        return withActions(buildUsage({
           plan,
           windows: [
             walletWindow({
@@ -175,7 +189,7 @@ export function makeUsage(c, deps = {}) {
           // 代价：标记后 magpie 在重新登录前不再用这个号（模型调用其实还好的），所以默认关。
           // 开关关 = 显式 kept，压过宿主对 error 文案的「重新登录」启发式（A1：默认不停号）。
           ...(dead && optionOf("mark-relogin") === true ? { signIn: "expired" } : { signIn: "kept" }),
-        })
+        }))
       } catch (e) {
         if (!isAccountLoginDead(loginError)) loginError = e
       }
