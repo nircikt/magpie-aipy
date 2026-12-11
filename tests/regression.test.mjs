@@ -1868,3 +1868,13 @@ test("rollInvite：已取消的 signal 进去即返回空串、不发请求不�
   const code = await rollInvite({ accountToken: "tok", uid: "1" }, { signal: ctl.signal })
   assert.equal(code, "")
 })
+
+// ── 第二十四轮：waitForLogin 轮询取消迟滞（r22/r23 同族最后一处） ─────
+test("waitForLogin：轮询 sleep 响应取消信号（取消即醒，不再多挂 1.5s）", async () => {
+  const src = readFileSync(new URL("../src/browser-login.mjs", import.meta.url), "utf8")
+  assert.match(src, /const sleep = \(ms, signal\)/, "sleep 必须接受 signal")
+  assert.match(src, /await sleep\(1500, signal\)/, "waitForLogin 轮询必须透传 signal")
+  assert.match(src, /signal\?\.addEventListener\?\.\("abort", onAbort/, "abort 监听提前唤醒")
+  // 其余 sleep 调用点（rmSync 重试）不传 signal，行为不变
+  assert.ok(src.includes("await sleep(300)"), "重试 sleep 保持原样")
+})

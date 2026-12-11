@@ -52,7 +52,20 @@ export function newProfileDir() {
   return join(cacheDir(), `trustoken-profile-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** 可被取消信号提前唤醒的 sleep（r24：waitForLogin 轮询间隔取消即醒，不再多挂 1.5s；
+ *  不传 signal 的调用点行为不变）。取消不抛错，由调用方在循环边界查 signal.aborted 退出。 */
+const sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve()
+    const done = () => {
+      clearTimeout(t)
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }
+    const onAbort = () => done()
+    const t = setTimeout(done, ms)
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+  })
 
 /** win32 固定候选路径（不做存在性过滤，纯函数方便测试锁形状） */
 export function winBrowserCandidatePaths(env = process.env) {
@@ -446,7 +459,7 @@ export async function launchLoginWindow(url, { timeoutMs = 20_000 } = {}) {
         if (String(e?.message || "").includes("UA 覆盖失败")) throw e
         // 页面跳转 / target 切换中，继续轮询
       }
-      await sleep(1500)
+      await sleep(1500, signal)
     }
     throw new Error("等待注册/登录超时（5 分钟）：请在新打开的窗口里完成注册或登录后重试")
   }

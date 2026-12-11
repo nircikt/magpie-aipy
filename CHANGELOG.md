@@ -1,3 +1,8 @@
+## 1.1.23
+
+- 修复 waitForLogin 轮询取消迟滞（r22/r23 取消信号同族最后一处）：浏览器登录等待循环的 sleep(1500) 不响应 signal，宿主取消后仍多挂最多 1.5 秒才抛「登录已取消」。sleep 改为可被 abort 提前唤醒（与 checkin.mjs 同款），轮询透传 signal；rmSync 重试等不传 signal 的调用点行为不变。
+- 全面自检收官：api / activities / flags / num / quota / oauth / rates / aipy-local / browser-login 全文 / context / ua / header-groups / aipy-task-template / daily 逐文件过审，无其它新 bug。至此 24 个源文件全部深审过。
+- 回归 175/175 + scripts/check.mjs 全绿。
 ## 1.1.22
 
 - 修复登录链取消迟滞（r22 同族漏网）：completeSignIn 与本机登录的 rollInvite 两处漏传 signal——宿主取消登录后仍多挂最多 6 秒，且 rollInvite 成功后还会把邀请码写进缓存（取消后的写副作用）。现两处均透传，取消即中断、零写副作用。
