@@ -155,7 +155,7 @@ export function taskFailWhy(r) {
   const t = r.tail ?? ""
   try {
     const j = JSON.parse(t)
-    const m = j?.message ?? j?.msg ?? j?.error?.message
+    const m = j?.message ?? j?.msg ?? (typeof j?.error === "string" ? j.error : j?.error?.message)
     if (m) return String(m).slice(0, 120)
   } catch {
     /* 截断的 JSON 走正则兜底 */
@@ -266,6 +266,10 @@ export function makeCheckin(c) {
           claimed = true
           parts.push(`${t.title} 领取 +${s} 灵石`)
         } else {
+          // 领取失败不能静默：任务全 claimable/claimed（无 gap）时③整块跳过、settle 不跑，
+          // 若不置 checkinFailed，outcome 落 done → 宿主当天不再重试、claimable 奖励跨天重置丢失
+          // （第六轮 P1，第四轮只修了 settle 路径，②同族漏网）。claimed 优先仍会盖过它。
+          checkinFailed = true
           parts.push(`${t.title} 领取失败：${r?.message || "未知原因"}`)
         }
       }

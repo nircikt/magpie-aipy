@@ -11,6 +11,7 @@
 import { randomBytes } from "node:crypto"
 import { buildMessages } from "./aipy-task-template.mjs"
 import { fetchOf } from "./api.mjs"
+import { classifyMessage } from "./status.mjs"
 
 export const REMOTE_TASK_BASE = "https://api.trustoken.cn/v1"
 /** 任务之间的最小间隔：过密会被结算漏掉（实测 40s 稳定，35s 留一点余量） */
@@ -85,8 +86,14 @@ export async function runRemoteTask({
       const j = JSON.parse(text)
       const codeNum = j?.code != null ? Number(j.code) : null
       const codeOk = codeNum === 0 || codeNum === 200
+      // 与 relay 同款判据（第六轮 P2 同步）：嵌套 error.code 成功码豁免 + 字符串 error 信封。
+      const errObj = j?.error
+      const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
+      const errIsSuccess = (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
+      const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
       const isErr =
-        (j?.error && (j.error.message || j.error.code)) ||
+        errIsStr ||
+        (errObj && typeof errObj === "object" && (errObj.message || errObj.code) && !errIsSuccess) ||
         j?.success === false ||
         (codeNum != null && !codeOk && !Array.isArray(j?.choices))
       if (isErr) ok = false

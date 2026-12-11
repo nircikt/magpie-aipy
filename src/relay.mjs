@@ -145,12 +145,17 @@ async function normalize200Json(res) {
   // 仅当 code 是成功码且 message 不是已知错误文案时豁免，避免掩盖真错误（如 code:0 但「余额不足」）。
   const errCodeNum = errObj?.code != null ? Number(errObj.code) : null
   const errIsSuccess = (errCodeNum === 0 || errCodeNum === 200) && classifyMessage(String(errObj?.message ?? "")) === 0
+  // 字符串 error 信封（OpenAI legacy / 部分代理：{"error":"余额不足，请充值"}）也是错误，
+  // 漏判会 200 透传被宿主当 completion 解析（第六轮 P2）。
+  const errIsStr = typeof errObj === "string" && errObj.trim() !== ""
   const isErr =
+    errIsStr ||
     (errObj && typeof errObj === "object" && (errObj.message || errObj.code) && !errIsSuccess) ||
     parsed?.success === false ||
     (codeNum != null && !codeOk && !Array.isArray(parsed?.choices))
   if (isErr) {
-    const msg = String(errObj?.message ?? parsed?.message ?? parsed?.msg ?? text).slice(0, 600)
+    const errMsg = errIsStr ? errObj : errObj?.message
+    const msg = String(errMsg ?? parsed?.message ?? parsed?.msg ?? text).slice(0, 600)
     const mapped = classifyMessage(msg) || 502
     return errorJson(mapped, String(errObj?.code ?? parsed?.code ?? "upstream_error"), msg, {
       "x-trustoken-vendor-status": "200",

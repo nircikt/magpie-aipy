@@ -43,9 +43,10 @@ export function pricingIndex(list) {
     const price = num(raw.model_price)
     // 「免费」必须厂商两项都明确报了有限数字且都为 0；缺字段/null/坏值 ≠ 声明 0，
     // 否则新上架未标价模型会被误标免费（skill §5：free 只认厂商声明）。
-    const explicitlyPriced =
-      raw.model_ratio != null && raw.model_price != null &&
-      Number.isFinite(Number(raw.model_ratio)) && Number.isFinite(Number(raw.model_price))
+    // 空串/布尔/空白串会被 Number() 骗成 0（finite），必须显式排除（第六轮 P2，与 api hasNum 同款）。
+    const hasNum = (v) =>
+      v != null && v !== "" && typeof v !== "boolean" && String(v).trim() !== "" && Number.isFinite(Number(v))
+    const explicitlyPriced = hasNum(raw.model_ratio) && hasNum(raw.model_price)
     out.set(id, {
       id,
       ratio,

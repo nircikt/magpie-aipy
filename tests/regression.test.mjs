@@ -21,7 +21,7 @@ import { makeLoader } from "../src/hooks/loader.mjs"
 import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
 import { writeJson, readJson } from "../src/store.mjs"
-import { nextBeijing8, settleDailyTasks, taskFailWhy } from "../src/hooks/checkin.mjs"
+import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin } from "../src/hooks/checkin.mjs"
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance } from "../src/api.mjs"
@@ -633,4 +633,63 @@ test("runRemoteTask：默认 fetchImpl 走宿主注入的 fetch（铁律 3，不
   const r = await runRemoteTask({ apiKey: "k", model: "qwen3.8-flash" }) // 不传 fetchImpl
   assert.equal(called, 1)
   assert.equal(r.ok, true)
+})
+
+// ── 第六轮 fresh-eyes 回归 ──────────────────────────────────────────────
+test("pricingIndex：空串/布尔/空白坏值不判免费（第六轮 P2，free 只认厂商明确报 0）", () => {
+  const idx = pricingIndex([
+    { model_name: "empty", model_ratio: "", model_price: 0 },
+    { model_name: "bool", model_ratio: false, model_price: 0 },
+    { model_name: "blank", model_ratio: " ", model_price: " " },
+    { model_name: "null", model_ratio: null, model_price: 0 },
+    { model_name: "zero", model_ratio: 0, model_price: 0 },
+    { model_name: "strzero", model_ratio: "0", model_price: "0" },
+  ])
+  assert.equal(idx.get("empty").free, false)
+  assert.equal(idx.get("bool").free, false)
+  assert.equal(idx.get("blank").free, false)
+  assert.equal(idx.get("null").free, false)
+  assert.equal(idx.get("zero").free, true)
+  assert.equal(idx.get("strzero").free, true)
+})
+
+test("normalizeUpstream：200 字符串 error 信封归一为错误（第六轮 P2，不再当 completion 透传）", async () => {
+  const credit = await normalizeUpstream(jsonRes(200, { error: "余额不足，请充值" }))
+  assert.equal(credit.status, 402)
+  const generic = await normalizeUpstream(jsonRes(200, { error: "upstream exploded" }))
+  assert.equal(generic.status, 502)
+  // 成功信封仍 200（字符串 error 豁免不误杀正常响应）
+  const ok = await normalizeUpstream(jsonRes(200, { choices: [{ message: { content: "hi" } }], usage: { total_tokens: 1 } }))
+  assert.equal(ok.status, 200)
+})
+
+test("taskFailWhy：200 字符串 error 信封取真实文案（第六轮 P2）", () => {
+  assert.equal(taskFailWhy({ status: 200, tail: '{"error":"余额不足，请充值"}' }), "余额不足，请充值")
+  assert.equal(taskFailWhy({ status: 200, tail: '{"error":{"message":"任务已完成"}}' }), "任务已完成")
+  assert.equal(taskFailWhy({ status: 500, tail: "" }), "HTTP 500")
+})
+
+test("runRemoteTask：嵌套成功码豁免 + 字符串 error 判错（第六轮 P2，与 relay 同款）", async () => {
+  const okEnv = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => jsonRes(200, { error: { code: "0", message: "success" } }) })
+  assert.equal(okEnv.ok, true)
+  const strErr = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => jsonRes(200, { error: "余额不足，请充值" }) })
+  assert.equal(strErr.ok, false)
+  const realErr = await runRemoteTask({ apiKey: "k", model: "m", fetchImpl: async () => jsonRes(200, { error: { code: 500, message: "上游错误" } }) })
+  assert.equal(realErr.ok, false)
+})
+
+// ⚠ 放在最后：configureFetch 设的是 api.mjs 模块级单例，避免影响同进程其它用例
+test("makeCheckin：②领奖失败 + 无任务 gap → outcome failed（第六轮 P1，不谎报 done 让奖励过期）", async () => {
+  const j = (obj) => ({ ok: true, status: 200, text: async () => JSON.stringify(obj) })
+  configureFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/api/user/checkin/status")) return j({ success: true, data: { checked_in_today: true, cycle_day: 5, user_level: 0 } })
+    if (u.includes("/api/user/daily_tasks/status")) return j({ success: true, data: { tasks: [{ task_type: "daily_ai_1", title: "完成 1 次 AI 任务", status: "claimable", progress: 1, target: 1 }] } })
+    if (u.includes("/api/user/daily_tasks/claim")) return j({ success: false, message: "操作太快了，稍后再试" })
+    return j({ success: true, data: {} })
+  })
+  const hook = makeCheckin({ PROVIDER: "aipy" })
+  const r = await hook(async () => ({ type: "oauth", accountToken: "tok", uid: "u1", key: "sk-x" }), {}, {})
+  assert.equal(r.outcome, "failed", "领奖失败且无 gap 时必须 failed 让宿主当天重试，不能 done")
+  assert.match(r.message, /领取失败/)
 })
