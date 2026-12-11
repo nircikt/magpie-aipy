@@ -20,7 +20,7 @@ import { makeUsage } from "../src/hooks/usage.mjs"
 import { makeModels } from "../src/hooks/models.mjs"
 import { makeRefresh } from "../src/hooks/refresh.mjs"
 import { makeLoader } from "../src/hooks/loader.mjs"
-import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
+import { makeMethods, readNewestBackup, loginCallback, backupAuth } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
 import { writeJson, readJson, fileOf } from "../src/store.mjs"
 import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin, hasSettling, beijingDay } from "../src/hooks/checkin.mjs"
@@ -1129,5 +1129,102 @@ test("makeCheckin：stalledToday + 满进度纯结算（need=0）→ 照常轮�
     assert.match(r.message, /本轮只等待并领取/)
   } finally {
     process.env.USERPROFILE = oldProfile
+  }
+})
+
+// ── 第十二轮（1.1.11）─────────────────────────────────────────────────────
+
+test("makeLoader：吞 signal 的注入 fetch 下，用户取消立即结算（不等满 TTFB）（第十二轮 P2）", async () => {
+  const ctl = new AbortController()
+  const loader = makeLoader(ctx, { ttfbMs: 5000, fetchImpl: () => new Promise(() => {}) })
+  const l = await loader(async () => ({ key: "k" }))
+  const t0 = Date.now()
+  const p = l.fetch("http://x/v1/chat/completions", { method: "POST", body: "{}", signal: ctl.signal })
+  setTimeout(() => ctl.abort(new Error("user_cancel")), 20)
+  await assert.rejects(p, /user_cancel/)
+  assert.ok(Date.now() - t0 < 1000, "取消必须立即结算，不能挂满 TTFB")
+})
+
+test("makeLoader：用户取消后晚到的 Response body 也被 cancel（第十二轮 P2）", async () => {
+  const ctl = new AbortController()
+  let resolveLate
+  let cancelled = 0
+  const late = new Promise((r) => { resolveLate = r })
+  const loader = makeLoader(ctx, { ttfbMs: 5000, fetchImpl: () => late })
+  const l = await loader(async () => ({ key: "k" }))
+  const p = l.fetch("http://x/v1/chat/completions", { method: "POST", body: "{}", signal: ctl.signal })
+  setTimeout(() => ctl.abort(new Error("user_cancel")), 20)
+  await assert.rejects(p, /user_cancel/)
+  resolveLate(new Response(new ReadableStream({ cancel() { cancelled++ } }), { status: 200 }))
+  await new Promise((r) => setTimeout(r, 40))
+  assert.ok(cancelled >= 1, "取消后晚到 body 也必须 cancel")
+})
+
+test("isKnownUid：legacy trustoken 键也算本插件账号（第十二轮 P2）", () => {
+  const dir = mkTmp()
+  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ trustoken: { uid: "42" }, "trustoken#s2": { uid: "7" } }))
+  assert.equal(isKnownUid("42", "aipy", { dir }), true)
+  assert.equal(isKnownUid("7", "aipy", { dir }), true)
+  assert.equal(isKnownUid("99", "aipy", { dir }), false)
+  assert.equal(isKnownUid("42", "other", { dir }), false, "别家 provider 不认 legacy 键")
+})
+
+test("backupAuth：原子写，撕裂的旧备份被完整覆盖、可恢复（第十二轮 P2）", () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const dir = join(home, ".cache", "magpie")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "aipy-auth-42.json"), '{"apiKey":"sk-old","backedUpAt":1') // 半截 JSON
+    assert.equal(readNewestBackup(dir), null, "撕裂备份不可用")
+    backupAuth("42", { apiKey: "sk-new", uid: "42", access: "at" })
+    const r = readNewestBackup(dir)
+    assert.equal(r.apiKey, "sk-new")
+    assert.equal(readdirSync(dir).filter((f) => f.endsWith(".tmp")).length, 0, "无 tmp 残留")
+  } finally {
+    process.env.USERPROFILE = old
+  }
+})
+
+test("makeModels：缓存命中不再 await pricing（价格表挂死不拖慢命中）（第十二轮 P2）", async () => {
+  let pricingCalls = 0
+  const m = makeModels(ctx, {
+    readModels: async () => [{ id: "aipy-fast", name: "AiPy Fast" }],
+    loadPricing: async () => {
+      pricingCalls++
+      if (pricingCalls > 1) return new Promise(() => {}) // 第二次起挂死
+      return new Map()
+    },
+  })
+  const auth = { key: "k-cache-hit" }
+  await m("aipy", { auth })
+  const t0 = Date.now()
+  const r = await m("aipy", { auth })
+  assert.ok(Date.now() - t0 < 200, "命中必须立即返回，不能等挂死的 pricing")
+  assert.ok(r["aipy-fast"])
+  assert.equal(pricingCalls, 1, "命中路径不该再调 pricing")
+})
+
+test("loadPricing：并发非强制拉取单飞，只打一次上游（第十二轮 P2）", async () => {
+  const home = mkTmp()
+  const old = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  try {
+    const f = fileOf("pricing", { siteId: "aipy" })
+    mkdirSync(dirname(f), { recursive: true })
+    writeJson(f, { at: "2000-01-01T00:00:00.000Z", list: [] }) // 过期缓存
+    let hits = 0
+    configureFetch(async () => {
+      hits++
+      await new Promise((r) => setTimeout(r, 30))
+      return jsonRes(200, { success: true, data: [{ model_name: "m", free: true }] })
+    })
+    const [a, b] = await Promise.all([loadPricing(), loadPricing()])
+    assert.equal(hits, 1, "并发共享同一次拉取，不踩踏")
+    assert.equal(a.size, 1)
+    assert.equal(b.size, 1)
+  } finally {
+    process.env.USERPROFILE = old
   }
 })

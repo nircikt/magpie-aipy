@@ -36,16 +36,19 @@ export function makeModels(c, deps = {}) {
   const localState = injected ? { cache: new Map(), inflight: new Map() } : null
 
   return async (_provider, { auth, signal } = {}) => {
+    const apiKey = auth ? auth.key || auth.apiKey || auth.access : ""
+    const fp = apiKey ? createHash("sha256").update(String(apiKey)).digest("hex").slice(0, 24) : ""
+    const st = localState ?? modelsState()
+    // 缓存命中必须先于 pricing()：命中值早已内嵌价格，先 await pricing 会在价格表过期
+    // 且上游慢时把 10min TTL 内的每次调用都拖最长 10s（第十二轮 P2）。
+    if (fp) {
+      const hit = st.cache.get(fp)
+      if (hit && Date.now() - hit.at < (hit.ok ? OK_TTL : FAIL_TTL)) return hit.value
+      if (st.inflight.has(fp)) return st.inflight.get(fp)
+    }
     const priceMap = await pricing().catch(() => new Map())
     const fallback = markFellBack(offlineCatalog(priceMap))
-    const apiKey = auth ? auth.key || auth.apiKey || auth.access : ""
     if (!apiKey) return fallback
-
-    const fp = createHash("sha256").update(String(apiKey)).digest("hex").slice(0, 24)
-    const st = localState ?? modelsState()
-    const hit = st.cache.get(fp)
-    if (hit && Date.now() - hit.at < (hit.ok ? OK_TTL : FAIL_TTL)) return hit.value
-    if (st.inflight.has(fp)) return st.inflight.get(fp)
 
     const p = (async () => {
       try {

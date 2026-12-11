@@ -8,8 +8,8 @@
 //
 // magpie 自己的账号列表就存在 `~/.config/magpie/plugin-auth.json`：
 //   internal/plugin/providers.go:632 每次 `Cached()` 都 `p.Accounts = accountsOf(readAuth(), p.ID)`，
-//   `accountsOf`（:686-707）按 `ProviderOf(key) == provider` 过滤 ⇒ 本插件是
-//   `trustoken` 与 `trustoken#<slot>` 两组 key。
+//   `accountsOf`（:686-707）按 `ProviderOf(key) == provider` 过滤 ⇒ 本插件现在是
+//   `aipy` 与 `aipy#<slot>` 两组 key（早期 provider id `trustoken` 的 legacy 键也兼容）。
 // 所以插件侧唯一可靠口径 = **只读**这个文件，且口径与 magpie 完全一致。
 //
 // ⚠ 读失败一律按「有账号」处理 —— 宁可少显示下载入口，也**不要**把下载链接挡在
@@ -60,14 +60,19 @@ export function readAuthStore(dir = magpieConfigDir()) {
 }
 
 /**
- * provider 的账号 key：`trustoken` 与 `trustoken#xxx`（与 magpie 的 accountsOf 同口径）。
+ * provider 的账号 key：`aipy`/`aipy#xxx`，并兼容本插件早期 provider id `trustoken` 的
+ * legacy 键（升级后旧键仍留在 plugin-auth.json，查重/已知账号必须同时认，否则只有
+ * legacy 键的升级用户会被放行重复导入、已在册账号被当新号滚邀请码，第十二轮 P2）。
  * @param {Record<string, any>} store
  * @param {string} provider
  * @returns {string[]}
  */
 export function accountKeysOf(store, provider) {
   if (!store || !provider) return []
-  return Object.keys(store).filter((k) => (k === provider || String(k).startsWith(`${provider}#`)) && store[k])
+  const prefixes = provider === "aipy" ? ["aipy", "trustoken"] : [provider]
+  return Object.keys(store).filter(
+    (k) => prefixes.some((p) => k === p || String(k).startsWith(`${p}#`)) && store[k],
+  )
 }
 
 let warned = false

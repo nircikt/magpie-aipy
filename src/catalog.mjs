@@ -33,6 +33,9 @@ export function writePricingCache(list) {
   return writeJson(FILE(), { at: new Date().toISOString(), list })
 }
 
+/** 默认 loader 的在途拉取（单飞）：并发 models/usage 调用共享同一次 /api/pricing，不踩踏 */
+let pricingInflight = null
+
 /**
  * 拿一张价格表（Map）。
  * @param {{ force?: boolean, ttlMs?: number, loader?: () => Promise<object[]> }} [opts]
@@ -43,16 +46,28 @@ export async function loadPricing(opts = {}) {
   const cached = readPricingCache()
   const fresh = cached && Date.now() - Date.parse(cached.at || 0) < ttlMs
   if (!force && fresh) return pricingIndex(cached.list)
+  // 单飞只用于默认 loader 的非强制拉取；注入 loader（测试）各自独立，互不串扰。
+  const shared = !force && loader === fetchPricing
+  if (shared && pricingInflight) return pricingInflight
+  const run = (async () => {
+    try {
+      const list = await loader()
+      // 成功的合法数组（含空数组＝厂商清空价格表）都写缓存并返回；仅异常/非法形状回退旧缓存。
+      // 否则空成功不更新 at → TTL 永远过期 → 旧价格表无限期复活、免费标记/单价失真（第九轮 P2）。
+      if (!Array.isArray(list)) return cached ? pricingIndex(cached.list) : new Map()
+      writePricingCache(list)
+      return pricingIndex(list)
+    } catch {
+      // 上游挂了 / 被墙 / 改路径：退回缓存，不抛
+      return cached ? pricingIndex(cached.list) : new Map()
+    }
+  })()
+  if (!shared) return run
+  pricingInflight = run
   try {
-    const list = await loader()
-    // 成功的合法数组（含空数组＝厂商清空价格表）都写缓存并返回；仅异常/非法形状回退旧缓存。
-    // 否则空成功不更新 at → TTL 永远过期 → 旧价格表无限期复活、免费标记/单价失真（第九轮 P2）。
-    if (!Array.isArray(list)) return cached ? pricingIndex(cached.list) : new Map()
-    writePricingCache(list)
-    return pricingIndex(list)
-  } catch {
-    // 上游挂了 / 被墙 / 改路径：退回缓存，不抛
-    return cached ? pricingIndex(cached.list) : new Map()
+    return await run
+  } finally {
+    pricingInflight = null
   }
 }
 

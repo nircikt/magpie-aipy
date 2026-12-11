@@ -17,6 +17,7 @@ import { QUOTA_PER_STONE, CHECKIN_WINDOW, PROVIDER_NAME } from "../src/context.m
 import { readTrustokenToken } from "../src/aipy-local.mjs"
 import { loadActivities, loadLevels } from "../src/catalog.mjs"
 import { activitySummary, levelText, levelName } from "../src/activities.mjs"
+import { hasNum } from "../src/num.mjs"
 
 for (const s of [process.stdout, process.stderr]) {
   try {
@@ -59,7 +60,10 @@ async function main() {
 
   const self = await fetchSelf(token, "")
   console.log(`账号：${mask(self?.username) || self?.id}  ·  ${PROVIDER_NAME}`)
-  console.log(`灵石：${stones(self?.quota).toFixed(2)}（累计消耗 ${stones(self?.used_quota).toFixed(2)}）`)
+  // used_quota 坏值（null/缺字段/空串/布尔/数组）过 hasNum，不拿 Number 骗成 0.00（第十二轮 P2，
+  // 与 usage.mjs 同口径）；quota 主线仍走 stones（缺字段时上游本就不该走到这）。
+  const usedText = hasNum(self?.used_quota) ? stones(self.used_quota).toFixed(2) : "未知"
+  console.log(`灵石：${stones(self?.quota).toFixed(2)}（累计消耗 ${usedText}）`)
 
   const levels = await loadLevels()
   const st = await checkinStatus(token, self?.id ?? "")

@@ -2,6 +2,23 @@
 
 格式：`## <版本> — <日期>`，每条写「用户能感知到什么」，不写内部重构流水。
 
+## 1.1.11 — 2026-12-11
+
+第十二轮 fresh-eyes 复审：第十一轮代码零回归，再补 5 个 P2（取消传播/备份原子性/legacy 键/缓存顺序/坏值）：
+
+- **用户取消进 TTFB race**：注入 fetch 吞 AbortSignal 时，取消原来被无视或挂满整个 TTFB（生产 180s）
+  才以超时错误而非 499 结算。现在 abort 独立结算分支立即以 signal.reason 上抛，晚到 Response body
+  在取消时也主动 cancel。
+- **backupAuth 改原子写**：裸 writeFileSync 覆盖写最终文件，进程写一半被杀会把该 uid 唯一备份撕成
+  半截 JSON、恢复入口报「没有可用的备份」。改走 store.writeJson（唯一 tmp + rename + 0600）。
+- **legacy trustoken 键纳入查重**：本插件早期 provider id 是 trustoken，升级后旧键仍在 plugin-auth.json；
+  isKnownUid/accountKeysOf 原来只认 aipy，只有 legacy 键的升级用户会被放行重复导入、已在册账号被当新号滚邀请码。
+- **models 缓存命中先于 pricing**：原来先 await pricing() 再查缓存，价格表过期且上游慢时把 10min TTL 内
+  每次命中都拖最长 10s。现在命中/inflight 直接返回；loadPricing 加单飞，并发拉取共享同一次上游请求。
+- **daily.mjs used_quota 坏值不谎报 0**：过 hasNum，null/缺字段显示「累计消耗 未知」（与 usage.mjs 同口径）。
+
+回归测试 117 → 123 全绿，契约自检全部通过。
+
 ## 1.1.10 — 2026-12-11
 
 第十一轮 fresh-eyes 复审：第十轮代码零回归，再补 1 个 P2（stalledToday 下的纯结算态被压成 0 等待）：

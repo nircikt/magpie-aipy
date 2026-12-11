@@ -50,14 +50,29 @@ export function makeLoader(c, deps = {}) {
                 }, ttfbMs)
               })
             : null
+          // 用户取消独立结算分支：注入 fetch 可能吞 AbortSignal（C3/C5），只靠它自己
+          // reject AbortError 会让取消被无视、或挂满整个 TTFB（生产 180s）才以超时错误
+          // 而非 499 结算（第十二轮 P2）。abort 一到立即以 signal.reason 结算。
+          let onAbort
+          const aborted = init?.signal
+            ? new Promise((_r, rej) => {
+                if (init.signal.aborted) { rej(init.signal.reason ?? new Error("aborted")); return }
+                onAbort = () => rej(init.signal.reason ?? new Error("aborted"))
+                init.signal.addEventListener("abort", onAbort, { once: true })
+              })
+            : null
           const p = fetchImpl(input, { ...init, signal })
-          // 超时先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
-          // 晚到的 Response body 既不消费也不取消会泄漏流/连接，超时已 abort 时主动 cancel（第十轮 P2）。
-          p.then((r) => { if (ctl.signal.aborted) { try { r?.body?.cancel?.() } catch {} } }, () => {})
+          // 超时/取消先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
+          // 晚到的 Response body 既不消费也不取消会泄漏流/连接，已 abort 时主动 cancel（第十轮 P2）。
+          p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.() } catch {} } }, () => {})
           try {
-            return await (timeout ? Promise.race([p, timeout]) : p)
+            const racers = [p, timeout, aborted].filter(Boolean)
+            return await (racers.length > 1 ? Promise.race(racers) : p)
           } catch (e) {
-            if (init?.signal?.aborted) throw e // 用户取消：透传，宿主按 499 处理
+            if (init?.signal?.aborted) {
+              ctl.abort(init.signal.reason) // 取消也中止底层；吞 signal 的 fetch 晚到 body 由上面 cancel
+              throw e // 用户取消：透传，宿主按 499 处理
+            }
             if (ctl.signal.aborted || String(e?.message ?? "").includes("ttfb_timeout")) {
               return new Response(
                 JSON.stringify({ error: { message: `上游首字节超时（${ttfbMs}ms）`, type: "upstream_timeout", code: "upstream_timeout" } }),
@@ -67,6 +82,7 @@ export function makeLoader(c, deps = {}) {
             throw e // 网络层错误：交宿主分类（502/503），不在此标登录失效
           } finally {
             if (timer) clearTimeout(timer)
+            if (onAbort) init.signal.removeEventListener("abort", onAbort)
           }
         }
         const res = await fetchWithTtfb()

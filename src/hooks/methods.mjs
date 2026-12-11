@@ -24,7 +24,7 @@ import { launchLoginWindow, aipyUserAgent, pickSessionCookie } from "../browser-
 import { fileOf, readJson, writeJson, removeJson } from "../store.mjs"
 import { readTrustokenToken } from "../aipy-local.mjs"
 import { execFileSync } from "node:child_process"
-import { writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { inviteToUse, rollInvite, isKnownAccount } from "../invite.mjs"
@@ -38,11 +38,13 @@ const LOGIN_PAGE = "https://www.trustoken.cn/login"
 function backupDir() {
   return join(homedir(), ".cache", "magpie")
 }
-function backupAuth(uid, record) {
+export function backupAuth(uid, record) {
   try {
-    mkdirSync(backupDir(), { recursive: true })
     const f = join(backupDir(), `aipy-auth-${String(uid || "unknown")}.json`)
-    writeFileSync(f, JSON.stringify({ ...record, type: "oauth", backedUpAt: Date.now() }), { mode: 0o600 })
+    // 必须走 store.writeJson（唯一 tmp + rename + 0600）：裸 writeFileSync 覆盖写最终文件，
+    // 进程写一半被杀（正是备份要防的宿主抹库/崩溃场景）会把该 uid 唯一备份撕成半截 JSON，
+    // readNewestBackup 逐文件跳过坏文件 → 恢复入口报「没有可用的备份」（第十二轮 P2）。
+    writeJson(f, { ...record, type: "oauth", backedUpAt: Date.now() })
   } catch {
     // 备份写不进去不影响登录
   }
