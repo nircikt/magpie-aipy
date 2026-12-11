@@ -393,10 +393,14 @@ export function makeCheckin(c) {
         // 任务完成是异步结算的：实测 12–20 秒常见，慢的会更久。这里按结算节奏轮询，
         // 一看到 claimable 立刻领，最多等 2 分钟；没等到也不丢——当天记录已补过，
         // 下一次签到会接着等并与 ② 一起把晚到账的奖励领掉。
+        // stalledToday 的 0 等待只适用于「还有缺口、今天已经补过不再重复发任务」；
+        // need=0 纯结算态（满进度待结算）必须照常等，否则只拉一次 status 就放弃，
+        // 晚几秒到账的 claimable 当轮领不到（第十一轮 P2）。
+        if (stalledToday && need === 0) parts.push("今日已补过任务、服务端结算中：本轮只等待并领取")
         const settle = await settleDailyTasks({
           status: () => dailyTaskStatus(token, uid, { signal }),
           claim: (task_type) => claimDailyTask(token, uid, task_type, { signal }),
-          maxWaitMs: stalledToday ? 0 : 120_000,
+          maxWaitMs: stalledToday && need > 0 ? 0 : 120_000,
           signal,
         })
         for (const cl of settle.claimed) {

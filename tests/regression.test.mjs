@@ -23,7 +23,7 @@ import { makeLoader } from "../src/hooks/loader.mjs"
 import { makeMethods, readNewestBackup, loginCallback } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
 import { writeJson, readJson, fileOf } from "../src/store.mjs"
-import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin, hasSettling } from "../src/hooks/checkin.mjs"
+import { nextBeijing8, settleDailyTasks, taskFailWhy, makeCheckin, hasSettling, beijingDay } from "../src/hooks/checkin.mjs"
 import { runRemoteTask } from "../src/aipy-remote.mjs"
 import { ensureAipyTasks } from "../src/aipy-local.mjs"
 import { ApiError, configureFetch, createApiToken, fetchBillingBalance, ensureApiKey } from "../src/api.mjs"
@@ -1093,4 +1093,41 @@ test("makeLoader：TTFB 超时后晚到的 Response body 被 cancel（第十轮 
   resolveLate(new Response(stream, { status: 200 })) // 注入 fetch 吞 signal，超时后才 resolve
   await new Promise((r) => setTimeout(r, 40))
   assert.ok(cancelled >= 1, "晚到 body 必须被 cancel，否则流/连接泄漏")
+})
+
+test("makeCheckin：stalledToday + 满进度纯结算（need=0）→ 照常轮询等待，不被压成 0 等待（第十一轮 P2）", async (t) => {
+  const home = mkTmp()
+  const oldProfile = process.env.USERPROFILE
+  process.env.USERPROFILE = home
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  try {
+    const uid = "u-stalled"
+    const stateFile = fileOf("aipy-daily", { siteId: "aipy", account: uid })
+    mkdirSync(dirname(stateFile), { recursive: true })
+    writeJson(stateFile, { day: beijingDay(), stalled: true, at: Date.now() })
+    let statusCalls = 0
+    configureFetch(async (url) => {
+      const u = String(url)
+      if (u.includes("/api/user/checkin/status")) return jsonRes(200, { success: true, data: { checked_in_today: true, cycle_day: 5, user_level: 0 } })
+      if (u.includes("/api/user/daily_tasks/status")) {
+        statusCalls++
+        return jsonRes(200, { success: true, data: { tasks: [{ task_type: "daily_ai_5", title: "T", status: "in_progress", progress: 5, target: 5 }] } })
+      }
+      if (u.includes("/api/user/self")) return jsonRes(200, { success: true, data: { id: 1, quota: 100 } })
+      return jsonRes(200, { success: true, data: {} })
+    })
+    const hook = makeCheckin({ PROVIDER: "aipy" })
+    const p = hook(async () => ({ type: "oauth", accountToken: "tok", uid, key: "sk-x" }), {}, {})
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setImmediate(r))
+      t.mock.timers.tick(12_000)
+    }
+    await new Promise((r) => setImmediate(r))
+    const r = await p
+    assert.ok(statusCalls > 3, `stalled+need=0 必须轮询等待（statusCalls=${statusCalls}），maxWait=0 只拉 1 次`)
+    assert.equal(r.outcome, "failed", "等满仍未结算 → failed 让宿主重试（不丢奖励）")
+    assert.match(r.message, /本轮只等待并领取/)
+  } finally {
+    process.env.USERPROFILE = oldProfile
+  }
 })
