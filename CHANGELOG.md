@@ -1,3 +1,9 @@
+## 1.1.31
+
+- 修复模型调用被上游 WAF 拦截（HTTP 521）：宿主 SDK 会用 `magpie/<版本>` 覆盖 loader 返回的 `headers.user-agent`，而 api.trustoken.cn 前置的加速乐对非 AiPy 客户端 UA 的 `/v1/chat/completions` 直接回 521 + JS 挑战。现在 loader 的自定义 `fetch` 在真正发请求前用 `withAiPyUA()` 把 UA 改回 AiPy Pro 客户端 UA，不再只依赖 loader 返回的 headers。
+- 对照实测：同 key、同 body、同 endpoint，仅换 UA —— `magpie/<版本>` → 521（约 50ms），`aipy-pro/2.1.1` → 200（SSE 正常）；3 个模型在 stream 与非 stream 下均 200。
+- 新增回归 1 条：字符串输入与 `Request` 输入都必须带 AiPy 客户端 UA；`node --test` 与 `scripts/check.mjs` 全绿。
+
 ## 1.1.30
 
 - 修复签到/领奖被站点加速乐（JSL）反爬拦死（2026-12-13 00:01 起活体复现）：`POST /api/user/checkin` 与 `POST /api/user/daily_tasks/claim` 回 **521** + `X-Via-JSL`，正文是设 `__jsl_clearance_s` 的脚本；旧代码在 `read()` 里直接抛「返回的不是 JSON：<script>…」，签到与领奖全挂。读接口（余额、令牌、价格表）不受影响，所以面板看着正常、只有签到红字。

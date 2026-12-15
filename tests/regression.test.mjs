@@ -21,6 +21,7 @@ import { _internal as indexInternal } from "../index.mjs"
 import { makeModels } from "../src/hooks/models.mjs"
 import { makeRefresh } from "../src/hooks/refresh.mjs"
 import { makeLoader } from "../src/hooks/loader.mjs"
+import { AIPY_UA } from "../src/ua.mjs"
 import { makeMethods, readNewestBackup, loginCallback, backupAuth } from "../src/hooks/methods.mjs"
 import { isKnownUid } from "../src/accounts.mjs"
 import { writeJson, readJson, fileOf } from "../src/store.mjs"
@@ -267,6 +268,33 @@ test("makeLoader：上游 403 额度文案经 loader.fetch 归一成 402", async
   const cfg = await loader(async () => ({ key: "k" }))
   const res = await cfg.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(res.status, 402)
+})
+
+// ── loader：宿主用 magpie/<版本> 覆盖 UA 时，发请求前改回 AiPy 客户端 UA ─────────
+// 上游 api.trustoken.cn 前置 WAF 对非 AiPy 客户端 UA 回 521 + JS 挑战，而宿主 SDK
+// 会覆盖 loader 返回的 headers.user-agent；只写 headers 不够（活体复现过）。
+test("makeLoader：fetch 发出的请求带 AiPy 客户端 UA，而不是宿主覆盖的 magpie UA", async () => {
+  const seen = []
+  const loader = makeLoader(ctx, {
+    fetchImpl: async (_input, init) => {
+      seen.push(new Headers(init?.headers))
+      return jsonRes(200, { choices: [{ message: { content: "ok" } }] })
+    },
+  })
+  const cfg = await loader(async () => ({ key: "k" }))
+  await cfg.fetch("https://api.trustoken.cn/v1/chat/completions", {
+    method: "POST",
+    body: "{}",
+    headers: { "user-agent": "magpie/0.1.6465", "x-aipy-session": "s" },
+  })
+  await cfg.fetch(new Request("https://api.trustoken.cn/v1/chat/completions", {
+    method: "POST",
+    body: "{}",
+    headers: { "user-agent": "magpie/0.1.6465" },
+  }))
+  assert.equal(seen.length, 2)
+  for (const h of seen) assert.equal(h.get("user-agent"), AIPY_UA)
+  assert.equal(seen[0].get("x-aipy-session"), "s")
 })
 
 // ── 登录入口：本机登录 oauth 型 + 备份恢复入口 + 备份读写 ───────────────────────
