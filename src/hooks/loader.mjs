@@ -14,7 +14,7 @@
 import { BASE } from "../context.mjs"
 import { replayableBody } from "../status.mjs"
 import { normalizeUpstream, TTFB_MS } from "../relay.mjs"
-import { AIPY_UA } from "../ua.mjs"
+import { AIPY_UA, withAiPyUA } from "../ua.mjs"
 
 export function makeLoader(c, deps = {}) {
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch
@@ -34,6 +34,9 @@ export function makeLoader(c, deps = {}) {
         "user-agent": AIPY_UA,
       },
       async fetch(input, init) {
+        // 宿主会用 `magpie/<版本>` 覆盖 headers 里的 UA，上游 WAF 对这个 UA 回 521；
+        // 必须在真正发请求前改回 AiPy 客户端 UA（见 src/ua.mjs 的 withAiPyUA）。
+        init = withAiPyUA(input, init)
         // 首发与重问共用：TTFB 用 Promise.race（不依赖 fetch 配合 abort）——
         // 宿主注入 fetch 可能吞 AbortSignal（C3/C5），只靠 ctl.abort 会永久挂死。
         // 超时分支主动 abort 底层并返回 504+kept；用户取消透传 499。

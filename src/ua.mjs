@@ -26,3 +26,18 @@ export function aipyUserAgent() {
 
 /** 一次算好：请求头里直接用这个常量，别每个请求重拼 */
 export const AIPY_UA = aipyUserAgent()
+
+/**
+ * 让一次出站请求一定带 AiPy 客户端 UA，返回可以直接交给 fetch 的 init。
+ *
+ * 只把 UA 写进 loader 返回的 `headers` 不够：宿主 SDK 会用 `magpie/<版本>` 覆盖它，
+ * 而 api.trustoken.cn 前置的加速乐 WAF 对非 AiPy 客户端 UA 的 /v1/chat/completions
+ * 直接回 521 + JS 挑战（同 key 同 body 只换 UA 的对照：magpie/<版本> → 521，
+ * aipy-pro/<版本> → 200）。所以在真正发请求前改回来，而不是依赖宿主合并头。
+ */
+export function withAiPyUA(input, init) {
+  const source = init?.headers ?? (input instanceof Request ? input.headers : undefined)
+  const headers = new Headers(source)
+  headers.set("user-agent", AIPY_UA)
+  return { ...init, headers }
+}
