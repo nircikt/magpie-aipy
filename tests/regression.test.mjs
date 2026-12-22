@@ -54,6 +54,23 @@ after(() => {
   }
 })
 
+
+// os.homedir() 在 POSIX 读 HOME、在 Windows 读 USERPROFILE —— 只设 USERPROFILE 时
+// macOS/Linux 上的测试仍读写真实家目录，缓存/账号会互相污染（第九~十八轮 P2 用例外）。
+// 两个都设，返回旧值供 restoreTestHome 还原。
+function setTestHome(home) {
+  const old = { home: process.env.HOME, profile: process.env.USERPROFILE }
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  return old
+}
+function restoreTestHome(old) {
+  if (old.home === undefined) delete process.env.HOME
+  else process.env.HOME = old.home
+  if (old.profile === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = old.profile
+}
+
 const jsonRes = (status, obj, headers = {}) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...headers } })
 
@@ -800,8 +817,7 @@ test("mergeModels：上游明确 lock 的模型不被静态补位复活；静态
 
 test("loadActivities：成功空数组（活动全下架）写空缓存并返回空，不复旧活动（第八轮 P2）", async () => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   try {
     const f = fileOf("activities", { siteId: "aipy" })
     mkdirSync(dirname(f), { recursive: true })
@@ -817,7 +833,7 @@ test("loadActivities：成功空数组（活动全下架）写空缓存并返回
     const out2 = await loadActivities({ force: true, loader: async () => { throw new Error("net down") } })
     assert.deepEqual(out2, [])
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
@@ -828,7 +844,7 @@ test("daily.mjs --activities：只列活动与等级，零签到/领奖 POST，�
   const daily = join(import.meta.dirname, "..", "scripts", "daily.mjs")
   const stub = pathToFileURL(join(import.meta.dirname, "fixtures", "daily-stub.mjs")).href
   const r = spawnSync(process.execPath, ["--import", stub, daily, "--activities"], {
-    env: { ...process.env, USERPROFILE: home, AIPY_TEST_LOG: log },
+    env: { ...process.env, HOME: home, USERPROFILE: home, AIPY_TEST_LOG: log },
     encoding: "utf8",
     timeout: 30_000,
   })
@@ -887,8 +903,7 @@ test("fetchOAuthCode/exchangeOAuthCode：外部取消信号合并进请求（第
 
 test("浏览器登录：getCookies 后取消 → 零后续网络、不写备份、返回 failed（第八轮 P1）", async () => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   const calls = []
   configureFetch(async (url) => { calls.push(String(url)); return jsonRes(200, { success: true, data: {} }) })
   try {
@@ -910,7 +925,7 @@ test("浏览器登录：getCookies 后取消 → 零后续网络、不写备份�
     try { backups = readdirSync(join(home, ".cache", "magpie")).filter((f) => /^aipy-auth-/.test(f)) } catch {}
     assert.equal(backups.length, 0, "取消后不能写账号备份")
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
@@ -930,8 +945,7 @@ test("settleDailyTasks：进度满但未结算（in_progress 5/5）→ 不判 do
 
 test("loadPricing：成功空数组写空缓存并返回空，不复旧价格表（第九轮 P2）", async () => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   try {
     const f = fileOf("pricing", { siteId: "aipy" })
     mkdirSync(dirname(f), { recursive: true })
@@ -948,14 +962,13 @@ test("loadPricing：成功空数组写空缓存并返回空，不复旧价格表
     const idx3 = await loadPricing({ force: true, loader: async () => { throw new Error("down") } })
     assert.equal(idx3.size, 0, "异常回退缓存（此时是空表）")
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
 test("loadLevels：成功空表不缓存、回退实测默认；上游恢复即取新表（第九轮 P2）", async () => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   try {
     const out = await loadLevels({ loader: async () => ({}) })
     assert.equal(out.length, 3, "空表回退 DEFAULT_LEVELS（0/50/300）")
@@ -963,7 +976,7 @@ test("loadLevels：成功空表不缓存、回退实测默认；上游恢复即�
     const out2 = await loadLevels({ loader: async () => ({ 0: { threshold: 0 }, 1: { threshold: 50 }, 2: { threshold: 300 }, 3: { threshold: 600 } }) })
     assert.equal(out2.length, 4, "上游恢复后立即取真实表")
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
@@ -975,8 +988,7 @@ test("levelText：空门槛表不谎报「已满级」（第九轮 P2）", () =>
 
 test("浏览器登录：rollInvite 期间取消 → 不写分组台账、不写备份、返回 failed（第九轮 P2）", async () => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   const ac = new AbortController()
   let selfCalls = 0
   configureFetch(async (url) => {
@@ -1003,7 +1015,7 @@ test("浏览器登录：rollInvite 期间取消 → 不写分组台账、不写�
     try { leaked = readdirSync(dir).filter((f) => readFileSync(join(dir, f), "utf8").includes('"777"')) } catch {}
     assert.deepEqual(leaked, [], "取消后分组台账/备份都不能写被取消账号的身份")
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
@@ -1061,8 +1073,7 @@ test("settleDailyTasks：领奖后轮询 status 抛错 → 带着已领奖励返
 
 test("loadLevels：读侧空缓存（fresh/过期+异常）回退默认，不返回 []（第十轮 P2）", async () => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   try {
     const f = fileOf("levels", { siteId: "aipy" })
     mkdirSync(dirname(f), { recursive: true })
@@ -1073,7 +1084,7 @@ test("loadLevels：读侧空缓存（fresh/过期+异常）回退默认，不返
     const out2 = await loadLevels({ loader: async () => { throw new Error("down") } })
     assert.equal(out2.length, 3, "过期空缓存 + 异常也回退默认")
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
@@ -1110,8 +1121,7 @@ test("makeLoader：TTFB 超时后晚到的 Response body 被 cancel（第十轮 
 
 test("makeCheckin：stalledToday + 满进度纯结算（need=0）→ 照常轮询等待，不被压成 0 等待（第十一轮 P2）", async (t) => {
   const home = mkTmp()
-  const oldProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const oldProfile = setTestHome(home)
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   try {
     const uid = "u-stalled"
@@ -1141,7 +1151,7 @@ test("makeCheckin：stalledToday + 满进度纯结算（need=0）→ 照常轮�
     assert.equal(r.outcome, "failed", "等满仍未结算 → failed 让宿主重试（不丢奖励）")
     assert.match(r.message, /本轮只等待并领取/)
   } finally {
-    process.env.USERPROFILE = oldProfile
+    restoreTestHome(oldProfile)
   }
 })
 
@@ -1184,8 +1194,7 @@ test("isKnownUid：legacy trustoken 键也算本插件账号（第十二轮 P2�
 
 test("backupAuth：原子写，撕裂的旧备份被完整覆盖、可恢复（第十二轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const dir = join(home, ".cache", "magpie")
     mkdirSync(dir, { recursive: true })
@@ -1196,7 +1205,7 @@ test("backupAuth：原子写，撕裂的旧备份被完整覆盖、可恢复（�
     assert.equal(r.apiKey, "sk-new")
     assert.equal(readdirSync(dir).filter((f) => f.endsWith(".tmp")).length, 0, "无 tmp 残留")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1221,8 +1230,7 @@ test("makeModels：缓存命中不再 await pricing（价格表挂死不拖慢�
 
 test("loadPricing：并发非强制拉取单飞，只打一次上游（第十二轮 P2）", async () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const f = fileOf("pricing", { siteId: "aipy" })
     mkdirSync(dirname(f), { recursive: true })
@@ -1238,7 +1246,7 @@ test("loadPricing：并发非强制拉取单飞，只打一次上游（第十二
     assert.equal(a.size, 1)
     assert.equal(b.size, 1)
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1354,8 +1362,7 @@ test("makeModels：并发冷启动单飞，pricing 与 /v1/models 各只拉一�
 
 test("readNewestBackup：缺 backedUpAt 回退 mtime，取最新而非字典序首个（第十四轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const dir = join(home, ".cache", "magpie")
     mkdirSync(dir, { recursive: true })
@@ -1367,14 +1374,13 @@ test("readNewestBackup：缺 backedUpAt 回退 mtime，取最新而非字典序�
     utimesSync(fZ, new Date(2000000), new Date(2000000)) // 字典序在后但 mtime 新
     assert.equal(readNewestBackup(dir).apiKey, "NEW", "应取 mtime 最新的 NEW，不是字典序首个 OLD")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
 test("saveGroup 不把账号组写进 default，defaultGroup 只给客户端身份（第十四轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     saveGroup({ uid: "999", accountId: "acc9", affCode: "AFF" })
     const all = readGroups()
@@ -1384,7 +1390,7 @@ test("saveGroup 不把账号组写进 default，defaultGroup 只给客户端身�
     assert.equal(d.uid, "", "defaultGroup 只给客户端身份")
     assert.equal(d.accountId, "")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1398,15 +1404,14 @@ test("codeFromLocation：大写 AIPY-PRO://OAUTH 也取 code（与粘贴回退�
 
 test("fileOf：account 含 Windows 非法字符（掩码手机号 *）被 sanitize，PKCE 能落盘（第十五轮 P1）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const f = fileOf("oauth-pkce", { siteId: "aipy", account: "138****0000" })
     assert.ok(!/[<>:"/\\|?*]/.test(basename(f)), "文件名不得含 Windows 非法字符")
     assert.equal(writeJson(f, { verifier: "v", challenge: "c" }), true, "旧代码 * 非法 → writeJson 恒 false")
     assert.equal(readJson(f, null).verifier, "v", "verifier 必须能落盘读回")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1427,8 +1432,7 @@ test("usageWindow：钱包型给 limit / aside 也抛（注释明言不写却只
 
 test("readGroups / readAccountCodes：数组形坏文件被排除，不当对象收（第十五轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const dir = join(home, ".cache", "magpie")
     mkdirSync(dir, { recursive: true })
@@ -1439,7 +1443,7 @@ test("readGroups / readAccountCodes：数组形坏文件被排除，不当对象
     saveGroup({ uid: "999", accountId: "a9" })
     assert.equal(readGroups().accounts["999"].uid, "999", "排除数组后 saveGroup 正常落盘")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1487,8 +1491,7 @@ test("makeLoader：晚到 errored body 的 cancel 拒绝被吞，不触发 unhan
 
 test("手机号登录粘贴回退：callback 接 {signal}，已取消零网络返回 failed（第十五轮 P2）", async () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   const calls = []
   configureFetch(async (url) => { calls.push(String(url)); return jsonRes(200, { success: true, data: {} }) })
   try {
@@ -1500,7 +1503,7 @@ test("手机号登录粘贴回退：callback 接 {signal}，已取消零网络�
     assert.match(out.error, /登录已取消/)
     assert.equal(calls.length, 0, "取消后粘贴回退也不能发任何请求（旧代码发 4 个）")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1528,8 +1531,7 @@ test("makeLoader：fetchImpl 同步抛错也清 timer/listener，不触发 unhan
 
 test("makeCheckin：settle 等待中被取消 + 零领取 → outcome failed 不孤儿化（第十六轮 P1）", async (t) => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   configureFetch(async (url) => {
     const u = String(url)
@@ -1549,7 +1551,7 @@ test("makeCheckin：settle 等待中被取消 + 零领取 → outcome failed 不
     const r = await p
     assert.equal(r.outcome, "failed", "取消+零领取必须 failed 让宿主当天重试，不能 done 孤儿化（旧代码落 done）")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1592,7 +1594,7 @@ test("daily.mjs：quota 缺字段显示未知、坏值不显示 NaN（第十七�
   const daily = join(import.meta.dirname, "..", "scripts", "daily.mjs")
   const stub = pathToFileURL(join(import.meta.dirname, "fixtures", "daily-stub.mjs")).href
   const run = (self) => spawnSync(process.execPath, ["--import", stub, daily, "--dry-run", "--token", "tok"], {
-    env: { ...process.env, USERPROFILE: home, AIPY_TEST_LOG: log, AIPY_TEST_SELF: JSON.stringify(self) },
+    env: { ...process.env, HOME: home, USERPROFILE: home, AIPY_TEST_LOG: log, AIPY_TEST_SELF: JSON.stringify(self) },
     encoding: "utf8", timeout: 30_000,
   })
   const miss = run({ id: 1, username: "13800000000", used_quota: 100 })
@@ -1606,22 +1608,20 @@ test("daily.mjs：quota 缺字段显示未知、坏值不显示 NaN（第十七�
 
 test("backupAuth：uid 含 Windows 非法字符被 sanitize，备份能落盘可恢复（第十七轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     backupAuth("138****0000", { apiKey: "sk-x", uid: "138****0000", access: "at" })
     const r = readNewestBackup()
     assert.ok(r, "掩码手机号 uid 备份必须落盘（旧代码 * 非法 writeJson 恒 false）")
     assert.equal(r.apiKey, "sk-x")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
 test("defaultGroup：坏文件 default:[] 不被当合法默认组，重建客户端身份（第十七轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const dir = join(home, ".cache", "magpie")
     mkdirSync(dir, { recursive: true })
@@ -1631,14 +1631,13 @@ test("defaultGroup：坏文件 default:[] 不被当合法默认组，重建客�
     assert.equal(d.uid, "", "重建客户端身份组")
     assert.ok(d.version, "带客户端身份字段")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
 test("makeCheckin：user_level 缺失/布尔不谎报等级（hasNum 守卫消息段）（第十七轮 P2）", async (t) => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   configureFetch(async (url) => {
     const u = String(url)
@@ -1656,7 +1655,7 @@ test("makeCheckin：user_level 缺失/布尔不谎报等级（hasNum 守卫消�
     assert.ok(!/凡人/.test(r.message), "缺 user_level 不谎报凡人（旧代码 levelName(undefined)=凡人）")
     assert.match(r.message, /今天已签到（本轮第 3 天）/)
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
@@ -1685,8 +1684,7 @@ test("makeModels：pricing 同步抛错不毒化 inflight，恢复后第二次�
 
 test("pickGroup：accounts 含 null 条目不抛 TypeError，回退默认组（第十八轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const dir = join(home, ".cache", "magpie")
     mkdirSync(dir, { recursive: true })
@@ -1696,14 +1694,13 @@ test("pickGroup：accounts 含 null 条目不抛 TypeError，回退默认组（�
     assert.doesNotThrow(() => { g = pickGroup() }, "null 条目不能炸掉手机号/浏览器登录")
     assert.ok(g && typeof g === "object" && !Array.isArray(g), "回退客户端身份默认组")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
 test("saveGroup：坏文件 accounts:[] 归一成对象，不撑稀疏数组、不丢组（第十八轮 P2）", () => {
   const home = mkTmp()
-  const old = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  const old = setTestHome(home)
   try {
     const dir = join(home, ".cache", "magpie")
     mkdirSync(dir, { recursive: true })
@@ -1717,7 +1714,7 @@ test("saveGroup：坏文件 accounts:[] 归一成对象，不撑稀疏数组、�
     const saved2 = JSON.parse(readFileSync(f, "utf8"))
     assert.equal(saved2.accounts["wechat_abc"].uid, "wechat_abc", "非数字 uid 组不被静默丢弃")
   } finally {
-    process.env.USERPROFILE = old
+    restoreTestHome(old)
   }
 })
 
